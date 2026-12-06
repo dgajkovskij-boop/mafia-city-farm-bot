@@ -3388,8 +3388,6 @@ local function build()
   statusTable = {}
   statusUid = nil
   registerEvents()
-  -- пропуск обучения и подсказок (как в старой версии)
-  pcall(startSkipGuides)
   pcall(function() uilog("READY", "mod", nil, "логирование уведомлений активно") end)
   log('mod: silent mode, no UI')
   return true
@@ -4281,20 +4279,6 @@ local function update()
   end
 
     -- settings from PC (mod_settings.json) + bot flag bot_on
-    -- перехват таймаута входа: игра не показывает окно «Таймаут входа»
-    pcall(function()
-      local B = xyd.Backend and xyd.Backend.get()
-      if B and B.loginConnectTimeOutCallback
-         and B.loginConnectTimeOutCallback ~= B.__modReconnect then
-        local rc = function()
-          log('LOGIN: gate timeout -> auto reconnect')
-          pcall(function() B:connect() end)
-        end
-        B.__modReconnect = rc
-        B.loginConnectTimeOutCallback = rc
-      end
-    end)
-
     if Time.time - lastBotCheck > 2 then
       lastBotCheck = Time.time
       local botOn = botFlagExists()
