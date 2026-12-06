@@ -406,6 +406,9 @@ local SENIOR_CHIP_FACTORY = 412
 -- появления виллы (чтобы UI успел догрузиться)
 GAME_READY = { at = nil, delay = 15 }
 
+-- тихий старт: до появления виллы не пишем шумные логи
+QUIET_START = true
+
 local function gameReady()
   local ok = false
   pcall(function()
@@ -419,6 +422,7 @@ local function gameReady()
   if pos == nil then GAME_READY.at = nil; return false end
   if not GAME_READY.at then
     GAME_READY.at = Time.time
+    QUIET_START = false
     log('GAME: ready base, wait ' .. tostring(GAME_READY.delay) .. 's')
   end
   return (Time.time - GAME_READY.at) >= GAME_READY.delay
@@ -1624,6 +1628,7 @@ end
 local UILOG = "/sdcard/Android/data/com.yottagames.hdfy/files/uilog.txt"
 
 local function uilog(kind, name, texts, extra)
+  if QUIET_START and kind ~= "READY" then return end
   pcall(function()
     local line = os.date("%H:%M:%S") .. " " .. kind .. " " .. tostring(name)
     if texts and #texts > 0 then
@@ -3030,7 +3035,9 @@ local function wrapDispatcher()
             end)
           end
 
-            log('EV ' .. n .. ' ' .. dumpMsg(event and event.params))
+            if not QUIET_START then
+              log('EV ' .. n .. ' ' .. dumpMsg(event and event.params))
+            end
             if n:find('ERROR') or n == '61440' then
               pcall(function()
                 local p = event and event.params
