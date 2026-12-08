@@ -1,0 +1,33 @@
+{
+  "id": 4,
+  "listvms_1": {
+    "vms": [
+      {
+        "index": 0,
+        "name": "MEmu",
+        "running": false
+      },
+      {
+        "index": 1,
+        "name": "MEmu 1",
+        "running": false
+      },
+      {
+        "index": 2,
+        "name": "MEmu 2",
+        "running": false
+      },
+      {
+        "index": 3,
+        "name": "MEmu 3",
+        "running": false
+      },
+      {
+        "index": 4,
+        "name": "MEmu 4",
+        "running": false
+      }
+    ],
+    "memuc": "C:\\Program Files\\Microvirt\\MEmu\\memuc.EXE"
+  }
+}
