@@ -1,13 +1,9 @@
 {
-    "title":  "тест 2",
-    "id":  2,
+    "title":  "тест 3",
+    "id":  3,
     "items":  [
                   {
                       "op":  "listvms"
-                  },
-                  {
-                      "op":  "info",
-                      "vm":  0
                   }
               ]
 }
