@@ -7,8 +7,8 @@
                 "sha256_main":  "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
             },
     "bot":  {
-                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.16/MafiaFarmBot.exe",
-                "version":  "1.0.16",
-                "sha256":  "b1b1fa72b452e3e17b8463866693f347b35ed68d76a9b399c23708dfde4a18e4"
+                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.17/MafiaFarmBot.exe",
+                "version":  "1.0.17",
+                "sha256":  "7158414fabafb7548d3101540869cee716cc4bfc130ae43216e29bc6f55f93e3"
             }
 }
