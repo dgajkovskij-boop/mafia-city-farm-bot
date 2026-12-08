@@ -1,6 +1,6 @@
 {
-    "title":  "тест агента",
-    "id":  1,
+    "title":  "тест 2",
+    "id":  2,
     "items":  [
                   {
                       "op":  "listvms"
