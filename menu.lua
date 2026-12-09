@@ -424,6 +424,7 @@ local function gameReady()
     GAME_READY.at = Time.time
     QUIET_START = false
     log('GAME: ready base, wait ' .. tostring(GAME_READY.delay) .. 's')
+    pcall(function() saveStatus('game', true, 'вилла на карте', 'success') end)
   end
   return (Time.time - GAME_READY.at) >= GAME_READY.delay
 end
