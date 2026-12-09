@@ -1,18 +1,18 @@
 {
     "agent":  {
-                  "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.21/DiagAgent.exe",
+                  "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.22/DiagAgent.exe",
                   "version":  "1.0.0",
                   "sha256":  "cc13f6835d0b7e6c30880a475717d13ab1bcfe0252fabf52fc5eff967d4f0311"
               },
     "bot":  {
-                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.21/MafiaFarmBot.exe",
-                "version":  "1.0.21",
-                "sha256":  "7b6c3c8344b8df1170c9564ace5405e929ffd102a1f908f6b765a2ba8dc70f14"
+                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.22/MafiaFarmBot.exe",
+                "version":  "1.0.22",
+                "sha256":  "0d3e479c2f3c84775247e8a667873ae54bdb9efa2fd825328979cf1c484a1722"
             },
     "mod":  {
-                "sha256_menu":  "23bd16c15f4c4e8bd45ddf4b6134b2fd1f7ecb82d9690114111370084a7817ce",
+                "sha256_menu":  "e6f4e0d4f26e98d94a614097f9bae118307f07db31a88cfbd121c6fcdc5e33b1",
                 "main_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
-                "version":  "2026-12-09-1",
+                "version":  "2026-12-06-4",
                 "menu_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
                 "sha256_main":  "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
             }
