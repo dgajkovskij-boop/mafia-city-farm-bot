@@ -163,11 +163,15 @@ local function readSettings()
   local lvl = tonumber(text:match('"criminal_level"%s*:%s*(%d+)')) or 1
   local mercType = tonumber(text:match('"criminal_merc_type"%s*:%s*(%d+)')) or 0
   local formation = tonumber(text:match('"criminal_formation"%s*:%s*(%d+)')) or 0
+  local attackLimit = tonumber(text:match('"criminal_attack_limit"%s*:%s*(%d+)')) or 0
+  local useEnergy = pick("criminal_use_energy_items")
   local miningType = tonumber(text:match('"mining_type"%s*:%s*(%d+)'))
   local miningLevel = tonumber(text:match('"mining_level"%s*:%s*(%d+)'))
   return { resources = pick("resources"), attack = pick("attack"),
            criminal = pick("criminal"), criminal_mode = mode, criminal_level = lvl,
            criminal_merc_type = mercType, criminal_formation = formation,
+           criminal_attack_limit = attackLimit,
+           criminal_use_energy_items = useEnergy,
            mining = pick("mining"), mining_type = miningType, mining_level = miningLevel,
            buffs = pick("buffs"),
            clan = pick("clan"),
@@ -896,6 +900,7 @@ local attackScanAt = 0
 local attackDir = 0
 local ATK_MONSTER_LEVEL = nil   -- nil = любой уровень; иначе конкретный (1..40)
 local attackTargetID = nil
+RANDOM_MERC_IDS = nil   -- глобальная (LuaJIT: лимит 200 локальных)
 local attackPendingPoint = nil
            -- ждём ответ FIND_MONSTER_OR_RESOURCE
 local attackUsed = {}
@@ -1764,6 +1769,29 @@ local function dumpRow1006()
 end
 
 -- ДАМП ИНВЕНТАРЯ: все предметы (id, кол-во, тип, имя)
+function dumpEnergyItems()   -- глобальная (лимит локальных)
+  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/energy_items.json", "w")
+  if not f then return end
+  local parts = {}
+  pcall(function()
+    local it = xyd.tables.item
+    for id = 21000000, 21000999 do
+      local nm = ""
+      pcall(function() nm = it:getName(id) end)
+      local tr = _G.__ or _G._
+      if type(tr) == "function" then pcall(function() nm = tr(nm) end) end
+      local low = tostring(nm or ""):lower()
+      if low:find("энерг") or low:find("energy") then
+        nm = tostring(nm):gsub('"', "'")
+        table.insert(parts, string.format('{"id":%s,"name":"%s"}', tostring(id), nm))
+      end
+    end
+  end)
+  f:write('{"energy_items":[' .. table.concat(parts, ",") .. ']}')
+  f:close()
+  log('dumpEnergyItems: ' .. tostring(#parts))
+end
+
 local function dumpInventory()
   local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/inventory_dump.json", "w")
   if not f then log('dumpInventory: cannot open') return end
@@ -3141,6 +3169,14 @@ local function wrapDispatcher()
           local n = midName(mid)
           if not n:find('HEARTBEAT') and not n:find('PING') and not n:find('TICK') then
             log('REQ ' .. n .. ' ' .. dumpMsg(msg))
+            if n:find('FIND_MONSTER') then
+              local okD, dumpFull = pcall(function() return dumpProto(msg) end)
+              if okD then log('FIND full: ' .. tostring(dumpFull)) end
+            end
+            if n:find('USE_RESOURCE_ITEM') or n:find('USE_ITEM') then
+              local okU, dumpU = pcall(function() return dumpProto(msg) end)
+              if okU then log('USE full: ' .. tostring(dumpU)) end
+            end
             if n:find('SEARCH') or n:find('SURFACE') or n:find('POINT')
                or n:find('MONSTER') or n:find('MARCH') or n:find('GANG') or n:find('RESOURCE') or n:find('GATHER') or n:find('OCCUPY')
                or n:find('COLLECT') or n:find('DONATE') or n:find('VIP') or n:find('SIGN')
@@ -3320,7 +3356,7 @@ local function onSinglePoint(event)
     if not (p and p.x) and params and params.points then
       pcall(function() p = params.points[1] end)
     end
-    log('single point: ' .. tostring(p and p.x) .. ',' .. tostring(p and p.y) .. ' type=' .. tostring(p and p.point_type))
+    log('single point: ' .. tostring(p and p.x) .. ',' .. tostring(p and p.y) .. ' type=' .. tostring(p and p.point_type) .. ' extra_id=' .. tostring(p and p.extra_id))
     local pend = attackPendingPoint
     if pend and p and p.x == pend.x and p.y == pend.y then
       attackPendingPoint = nil
@@ -3599,7 +3635,8 @@ end
 -- игровой поиск цели (как FIND_MONSTER_OR_RESOURCE)
 local function doFindTarget()
   local mid = attackTargetID
-  if not mid then
+  local hasRandom = RANDOM_MERC_IDS and #RANDOM_MERC_IDS > 0
+  if not mid and not hasRandom then
     saveStatus('criminal', false, 'нет id цели', 'error')
     criminalCycle = false
     criminalDone = true
@@ -3609,7 +3646,15 @@ local function doFindTarget()
   local ok, err = pcall(function()
     local msg = messages_pb.find_monster_or_resource_req()
     msg.point_type = 2          -- монстр
-    msg.extra_id = mid
+    if RANDOM_MERC_IDS and #RANDOM_MERC_IDS > 0 then
+      msg.extra_id = 0
+      for _, id in ipairs(RANDOM_MERC_IDS) do
+        table.insert(msg.extra_ids, id)
+      end
+      log('FIND: random merc x' .. tostring(#RANDOM_MERC_IDS))
+    else
+      msg.extra_id = mid
+    end
     msg.ignore_num = 0
     xyd.Backend.get():request(xyd.mid.FIND_MONSTER_OR_RESOURCE, msg)
   end)
@@ -3789,6 +3834,37 @@ criminalRemain = function()
   return mx
 end
 
+function tryUseEnergyItem()   -- глобальная (лимит локальных переменных)
+  local want = { 21000067, 21000068, 21000069 }   -- 10 / 50 / 100 энергии
+  local bp = nil
+  pcall(function() bp = playerModel():getBackpack() end)
+  if not bp then return false end
+  for _, id in ipairs(want) do
+    local has = false
+    pcall(function()
+      for _, v in ipairs(bp.items_ or {}) do
+        if tonumber(v.itemID) == id and (tonumber(v.itemNum) or 0) > 0 then
+          has = true
+          break
+        end
+      end
+    end)
+    if has then
+      local ok = pcall(function()
+        local msg = messages_pb.use_resource_item_req()
+        msg.item_id = id
+        msg.item_num = 1
+        xyd.Backend.get():request(xyd.mid.USE_RESOURCE_ITEM, msg)
+      end)
+      if ok then
+        log('ENERGY: use item ' .. tostring(id))
+        return true
+      end
+    end
+  end
+  return false
+end
+
 local function doCriminalTick(st)
   -- все функции работают только при включённом боте (файл bot_on)
   if not botFlagExists() then
@@ -3863,27 +3939,54 @@ local function doCriminalTick(st)
 
   local mode = st.criminal_mode or "street"
   local level = tonumber(st.criminal_level) or 1
+  local attackLimit = tonumber(st.criminal_attack_limit) or 0
+  if attackLimit > 0 and criminalSentCount >= attackLimit then
+    saveStatus('criminal', true,
+      string.format('выполнено: %d атак (лимит %d)', criminalSentCount, attackLimit), 'success')
+    log('CRIMINAL: done by limit ' .. tostring(criminalSentCount) .. '/' .. tostring(attackLimit))
+    criminalSentCount = 0
+    criminalDone = true
+    criminalCycle = false
+    return
+  end
   local mtype = tonumber(st.criminal_merc_type) or 0
   local form = tonumber(st.criminal_formation) or 0
   criminalFormation = form
 
   local mid = nil
+  RANDOM_MERC_IDS = nil
   if mode == "merc" then
-    -- наёмник: id по типу (101..109) и уровню (1..4)
     if mtype <= 0 then
-      saveStatus('criminal', false, 'не выбран тип наёмников', 'error')
-      criminalDone = true
-      criminalCycle = false
-      return
-    end
-    pcall(function()
-      local conf = xyd.OutstandMonsterConf and xyd.OutstandMonsterConf[mtype]
-      local ids = conf and conf.monsterIDs
-      if ids and type(ids) == "table" then
-        local lv = math.max(1, math.min(#ids, math.floor(level)))
-        mid = ids[lv]
+      local rids = {}
+      pcall(function()
+        for _, conf in pairs(xyd.OutstandMonsterConf or {}) do
+          local list = conf and conf.monsterIDs
+          if list and type(list) == "table" and #list > 0 then
+            local lv = math.max(1, math.min(#list, math.floor(level)))
+            local id = list[lv]
+            if id then table.insert(rids, id) end
+          end
+        end
+      end)
+      if #rids == 0 then
+        saveStatus('criminal', false, 'нет типов наёмников', 'error')
+        criminalDone = true
+        criminalCycle = false
+        return
       end
-    end)
+      RANDOM_MERC_IDS = rids
+      mid = 0
+      log('CRIMINAL: random merc level=' .. tostring(level) .. ' ids=' .. tostring(#rids))
+    else
+      pcall(function()
+        local conf = xyd.OutstandMonsterConf and xyd.OutstandMonsterConf[mtype]
+        local list = conf and conf.monsterIDs
+        if list and type(list) == "table" then
+          local lv = math.max(1, math.min(#list, math.floor(level)))
+          mid = list[lv]
+        end
+      end)
+    end
   else
     pcall(function() mid = xyd.tables.monster:getNormalMonsterIDByLevel(level) end)
   end
@@ -3895,9 +3998,20 @@ local function doCriminalTick(st)
   end
 
   local tili, need = 0, 0
+  local energyReq = mid
+  if RANDOM_MERC_IDS and #RANDOM_MERC_IDS > 0 then
+    energyReq = RANDOM_MERC_IDS[1]
+  end
   pcall(function() tili = playerModel():getTili() end)
-  pcall(function() need = xyd.tables.monster:getUsedPower(mid) end)
+  pcall(function() need = xyd.tables.monster:getUsedPower(energyReq) end)
+  if not need or need <= 0 then need = 0 end
   if tili < need then
+    if st.criminal_use_energy_items and tryUseEnergyItem() then
+      saveStatus('criminal', true,
+        string.format('энергии нет (%s/%s) — пополняю предметом', tostring(tili), tostring(need)),
+        'running')
+      return
+    end
     if criminalSentCount > 0 then
       saveStatus('criminal', true,
         string.format('выполнено: отправлено %d · причина остановки: не хватает энергии (%s из %s)',
@@ -4055,6 +4169,18 @@ local function update()
       pcall(function() os.remove(cmdPath) end)
       log("CMD dump_double")
       pcall(dumpDoubles)
+    end
+  end
+
+  -- команда: дамп предметов энергии
+  do
+    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_energy_items"
+    local cf = io.open(cmdPath, "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove(cmdPath) end)
+      log("CMD dump_energy_items")
+      pcall(dumpEnergyItems)
     end
   end
 
