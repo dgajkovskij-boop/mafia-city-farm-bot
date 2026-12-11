@@ -1,19 +1,19 @@
 {
-    "agent":  {
-                  "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.23/DiagAgent.exe",
-                  "version":  "1.0.0",
-                  "sha256":  "cc13f6835d0b7e6c30880a475717d13ab1bcfe0252fabf52fc5eff967d4f0311"
-              },
-    "bot":  {
-                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.23/MafiaFarmBot.exe",
-                "version":  "1.0.23",
-                "sha256":  "4d96dfbefc2eec450834a686f70dbfe690b964e65f39827bce21f1a286442bfc"
-            },
-    "mod":  {
-                "sha256_menu":  "682efc2fd01fd4da4facc25c9c1b34a285b7599a8c667eb40842309cfe3c9a30",
-                "main_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
-                "version":  "2026-12-11-1",
-                "menu_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
-                "sha256_main":  "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
-            }
+  "bot": {
+    "version": "1.0.24",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.24/MafiaFarmBot.exe",
+    "sha256": "f66f44c157fe2bdc0b03bc0a55e6ba2309e6d3ceb302745dc52b7a6158ef6167"
+  },
+  "mod": {
+    "version": "2026-12-12-1",
+    "menu_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
+    "main_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
+    "sha256_menu": "f44c26064bbdf19d9b95f681bfb030acb99b42aea947781651802b8ee2077cf6",
+    "sha256_main": "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
+  },
+  "agent": {
+    "version": "1.0.0",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.23/DiagAgent.exe",
+    "sha256": "cc13f6835d0b7e6c30880a475717d13ab1bcfe0252fabf52fc5eff967d4f0311"
+  }
 }
