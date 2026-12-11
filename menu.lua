@@ -1,6 +1,7 @@
 print('[MODMENU] v45 start')
 local TRACE_PATH = "/sdcard/Android/data/com.yottagames.hdfy/files/trace.log"
 local traceF = nil
+-- Логирует сырые данные (трассировка).
 local function traceRaw(line)
   if not traceF then
     traceF = io.open(TRACE_PATH, "w")
@@ -27,6 +28,7 @@ local attackUseFormation = false
 local attackUseDefault = false
 local criminalCycle = false
 local criminalFormation = 0
+FORMATION_EMPTY = FORMATION_EMPTY or {}   -- [form]=true: состав пуст, больше не ждём
 local criminalSentCount = 0
 local criminalPending = nil
 local criminalWaiting = false
@@ -53,15 +55,16 @@ local function freeMarchLines()
   return limit - used, used, limit
 end
 
+-- Останавливает добычу
 local function stopMining(reason, isError)
   log('STOPMINING CALLED: ' .. tostring(reason))
   miningBlocked = true
-  if miningSentCount > 0 then
+  if isError then
+    saveStatus('mining', false, reason, 'error')
+  elseif miningSentCount > 0 then
     saveStatus('mining', true,
       string.format('выполнено: отправлено %d · причина остановки: %s', miningSentCount, reason),
       'success')
-  elseif isError then
-    saveStatus('mining', false, reason, 'error')
   else
     saveStatus('mining', true, 'выполнено: ' .. reason, 'success')
   end
@@ -70,6 +73,7 @@ end
 local miningPrevType = nil
 local miningPrevLevel = nil
 local RES_NAMES = { [0] = "Карго", [1] = "Металл", [2] = "Аммуниция", [3] = "Денежный центр", [10] = "Золото" }
+-- Возвращает имя ресурса.
 local function resName(tp) return RES_NAMES[tonumber(tp)] or ("тип " .. tostring(tp)) end
 local pickGatherArmyGame
 local gatherAwaitPoint = nil
@@ -81,6 +85,7 @@ local BOT_FLAG = "/sdcard/Android/data/com.yottagames.hdfy/files/bot_on"
 local lastBotCheck = 0
 local botFlagState = nil
 
+-- Проверяет наличие файла bot_on (бот включён).
 local function botFlagExists()
   local f = io.open(BOT_FLAG, "rb")
   if f then
@@ -114,6 +119,7 @@ local settingsState = nil
 TRIAL = { file = "/sdcard/Android/data/com.yottagames.hdfy/files/trial.dat",
           days = 30, expired = false, checked = false }
 
+-- Проверяет trial
 function checkTrial()
   if TRIAL.checked then return end
   TRIAL.checked = true
@@ -147,12 +153,14 @@ end
 
 checkTrial()
 
+-- Читает настройки
 local function readSettings()
   local f = io.open(SETTINGS_FLAG, "rb")
   if not f then return nil end
   local text = f:read("*a")
   f:close()
   if not text or #text == 0 then return nil end
+  -- Выбирает элемент из списка.
   local function pick(key)
     local v = text:match('"' .. key .. '"%s*:%s*([%a]+)')
     if v == "true" then return true end
@@ -165,14 +173,25 @@ local function readSettings()
   local formation = tonumber(text:match('"criminal_formation"%s*:%s*(%d+)')) or 0
   local attackLimit = tonumber(text:match('"criminal_attack_limit"%s*:%s*(%d+)')) or 0
   local useEnergy = pick("criminal_use_energy_items")
+  local lang = text:match('"lang"%s*:%s*"(%a+)"') or 'ru'
   local miningType = tonumber(text:match('"mining_type"%s*:%s*(%d+)'))
   local miningLevel = tonumber(text:match('"mining_level"%s*:%s*(%d+)'))
+  local trainFlag = pick("train")
+  local trainCfg = {}
+  for _, bid in ipairs({ 16, 17, 18, 19 }) do
+    trainCfg[bid] = {
+      enabled = pick("train_b" .. bid .. "_enabled") or false,
+      level = tonumber(text:match('"train_b' .. bid .. '_level"%s*:%s*(%d+)')) or 1,
+      num = tonumber(text:match('"train_b' .. bid .. '_num"%s*:%s*(%d+)')) or 100,
+    }
+  end
   return { resources = pick("resources"), attack = pick("attack"),
            criminal = pick("criminal"), criminal_mode = mode, criminal_level = lvl,
            criminal_merc_type = mercType, criminal_formation = formation,
            criminal_attack_limit = attackLimit,
            criminal_use_energy_items = useEnergy,
            mining = pick("mining"), mining_type = miningType, mining_level = miningLevel,
+           train = trainFlag, train_cfg = trainCfg, lang = lang,
            buffs = pick("buffs"),
            clan = pick("clan"),
            clan_invest = pick("clan_invest"), clan_gold = pick("clan_gold"),
@@ -209,8 +228,10 @@ saveStatus = function(key, ok, text, state)
   end
   local parts = {}
   for k, v in pairs(statusTable) do
+    local txt = tostring(v.text or "")
+    txt = txt:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
     table.insert(parts, string.format('"%s":{"ok":%s,"text":"%s","ts":%d,"state":"%s","uid":"%s"}',
-      k, v.ok and "true" or "false", v.text, v.ts, tostring(v.state or "idle"),
+      k, v.ok and "true" or "false", txt, v.ts, tostring(v.state or "idle"),
       tostring(v.uid or "")))
   end
   local fh = io.open(STATUS_FLAG, "wb")
@@ -239,42 +260,9 @@ local DUMP_FLAG = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_players"
 local DUMP_OUT = "/sdcard/Android/data/com.yottagames.hdfy/files/players.txt"
 local dump = nil
 
-local function fileExists(path)
-  local f = io.open(path, "rb")
-  if f then f:close() return true end
-  return false
-end
 
-local function dumpStart()
-  local radius = 300
-  local ff = io.open(DUMP_FLAG, "rb")
-  if ff then
-    local line = ff:read("*l")
-    ff:close()
-    local r = tonumber(line)
-    if r then radius = r end
-    os.remove(DUMP_FLAG)
-  end
-  local cx, cy = 600, 600
-  if radius < 600 then
-    pcall(function()
-      local c = playerModel():getCastlePos()
-      cx = math.floor(c.x / 30) * 30 + 15
-      cy = math.floor(c.y / 30) * 30 + 15
-    end)
-  end
-  local f = io.open(DUMP_OUT, "wb")
-  if f then f:write("x;y;player_id;name\n") f:close() end
-  local x0 = math.max(15, math.min(1185, cx - radius))
-  local x1 = math.max(15, math.min(1185, cx + radius))
-  local y0 = math.max(15, math.min(1185, cy - radius))
-  local y1 = math.max(15, math.min(1185, cy + radius))
-  dump = { x0 = x0, x1 = x1, y0 = y0, y1 = y1,
-           cx = x0, cy = y0, step = 30, seen = {}, count = 0,
-           waiting = false, sentAt = 0, nextAt = 0, blocks = 0 }
-  log('dump: started center=' .. cx .. ',' .. cy .. ' radius=' .. radius)
-end
 
+-- Выводит в лог содержимое запроса.
 local function dumpRequest()
   if not dump then return end
   pcall(function()
@@ -290,6 +278,7 @@ local function dumpRequest()
   dump.sentAt = Time.time
 end
 
+-- Выводит в лог следующий ответ обработчика.
 local function dumpNext()
   if not dump then return end
   dump.cx = dump.cx + dump.step
@@ -306,6 +295,7 @@ local function dumpNext()
   dump.nextAt = Time.time + 0.35
 end
 
+-- Выводит в лог перехваченный вызов.
 local function dumpHandle(event)
   if not dump then return end
   local params = event and event.params
@@ -334,21 +324,8 @@ local function dumpHandle(event)
   dumpNext()
 end
 
-local function startSkipGuides()
-  local q = {}
-  pcall(function()
-    for _, v in pairs(xyd.GuideType or {}) do
-      if type(v) == 'number' then table.insert(q, v) end
-    end
-  end)
-  table.sort(q)
-  guideQueue = q
-  guideIdx = 1
-  guideTotal = #q
-  guideNextAt = 0
-  log('skip guides: queued ' .. guideTotal)
-end
 
+-- Пропускает обучающие окна (гайды).
 local function pumpSkipGuides()
   if not guideQueue or guideIdx > guideTotal then return end
   if Time.time < guideNextAt then return end
@@ -375,6 +352,7 @@ end
 local POINT_RESOURCE = 13
 local MAP_TYPE_KINGDOM = 0
 
+-- Собирает выполненную работу/ресурсы.
 local function collect(root, cls, limit)
   local out = {}
   local stack = {root}
@@ -413,6 +391,7 @@ GAME_READY = { at = nil, delay = 15 }
 -- тихий старт: до появления виллы не пишем шумные логи
 QUIET_START = true
 
+-- Готова ли игра (загружены данные).
 local function gameReady()
   local ok = false
   pcall(function()
@@ -432,6 +411,7 @@ local function gameReady()
   return (Time.time - GAME_READY.at) >= GAME_READY.delay
 end
 
+-- Выполняет сбор
 local function doCollect(tag)
   if not gameReady() then return end
   local ok, err = pcall(function()
@@ -545,7 +525,8 @@ local function doCollect(tag)
 
     if total == 0 then
       log('collect[' .. tostring(tag) .. ']: nothing ready')
-      saveStatus('resources', true, 'нечего собирать', 'success')
+      RES_TEXT = T('status.collect.nothing')
+      saveStatus('resources', true, RES_TEXT, 'success')
       return
     end
     log('collect[' .. tostring(tag) .. ']: sent res=' .. #resIds .. ' tech=' .. #techIds
@@ -556,9 +537,8 @@ local function doCollect(tag)
       if #civiIds > 0 then table.insert(parts2, 'Civi ' .. tostring(#civiIds)) end
       if #legacyIds > 0 then table.insert(parts2, 'Legacy ' .. tostring(#legacyIds)) end
       if coinCount > 0 then table.insert(parts2, 'монеты ' .. tostring(coinCount)) end
-      saveStatus('resources', true,
-        'собираю: ' .. tostring(total) .. ' зданий (' .. table.concat(parts2, ', ') .. ')',
-        'running')
+      RES_TEXT = T('status.collect.done', tostring(total), table.concat(parts2, ', '))
+      saveStatus('resources', true, RES_TEXT, 'success')
   end)
   if not ok then log('collect error: ' .. tostring(err)) end
 end
@@ -613,6 +593,7 @@ local function pickTroops(needLoad)
   return out, remaining
 end
 
+-- Отправляет марш to
 local function sendMarchTo(x, y, resID, resNum)
   local ok, err = pcall(function()
     local weight = 1
@@ -654,133 +635,10 @@ local attackIDs = {}
 local attackLevel = 1
 local attackTarget = nil
 
--- собрать id монстров для уровня (обычные, не активити), максимум N штук
-local function gangIDsForLevel(level)
-  local out, levels = {}, {}
-  pcall(function()
-    local all = xyd.tables.monster:getAllIDs()
-    for _, id in ipairs(all) do
-      local ok, lv = pcall(function() return xyd.tables.monster:getLevel(id) end)
-      if ok and lv then
-        levels[lv] = true
-        if lv == level then
-          local act = nil
-          pcall(function() act = xyd.tables.monster:getActivityID(id) end)
-          if not act or act == 0 then
-            table.insert(out, id)
-          end
-        end
-      end
-      if #out >= 3 then break end
-    end
-  end)
-  return out, levels
-end
 
-local function sendAttackTo(x, y)
-  local ok, err = pcall(function()
-    local limit = 0
-    pcall(function() limit = xyd.getMarchSoldierNumLimit() end)
-    if not limit or limit <= 0 then limit = 200000 end
 
-    local msg = messages_pb.march_to_monster_req()
-    msg.to_x = x
-    msg.to_y = y
 
-    local totalUnits, types = 0, 0
-    local am = xyd.ModelManager.get():loadModel(xyd.ModelType.ARMY)
-    local infos = nil
-    pcall(function() infos = am:getAllArmyInfos() end)
-    if infos then
-      for _, info in pairs(infos) do
-        local num, id = 0, nil
-        pcall(function() num = info:getNumber() end)
-        pcall(function() id = info:getID() end)
-        if id and num and num > 0 and totalUnits < limit then
-          local take = math.min(num, limit - totalUnits)
-          if take > 0 then
-            local ai = messages_pb.army_info()
-            ai.table_id = id
-            ai.army_num = take
-            table.insert(msg.army_list, ai)
-            totalUnits = totalUnits + take
-            types = types + 1
-          end
-        end
-      end
-    end
-
-    if types == 0 then
-      status('ATTACK: no troops')
-      return
-    end
-
-    log('attack: march to ' .. tostring(x) .. ',' .. tostring(y)
-        .. ' types=' .. types .. ' units=' .. totalUnits .. ' limit=' .. tostring(limit))
-    xyd.Backend.get():request(xyd.mid.MARCH_TO_MONSTER, msg)
-    pendingMarchCheck = { x = x, y = y, t = Time.time }
-    status('ATTACK: sent')
-  end)
-  if not ok then log('attack error: ' .. tostring(err)) end
-end
-
-local function doAttack()
-  local ok, err = pcall(function()
-    local lv = 1
-    pcall(function() lv = playerModel():getMonsterLevel() or 1 end)
-
-    -- ищем наибольший уровень <= lv, для которого реально есть монстр 9400..9439
-    local mid = nil
-    local chosenLv = lv
-    for l = lv, math.max(1, lv - 30), -1 do
-      local id = nil
-      pcall(function() id = xyd.tables.monster:getNormalMonsterIDByLevel(l) end)
-      if id and id >= 9400 and id <= 9439 then
-        local lid = nil
-        pcall(function() lid = xyd.tables.monster:getLevel(id) end)
-        if lid == l then
-          mid = id
-          chosenLv = l
-          break
-        end
-      end
-    end
-    lv = chosenLv
-    log('attack: level=' .. tostring(lv) .. ' monsterID=' .. tostring(mid))
-    if not mid then
-      status('ATTACK: no monster id')
-      return
-    end
-
-    attackIDs = mid
-    attackLevel = lv
-
-    local mt = nil
-    pcall(function() mt = xyd.MainScene.get():getMapType() end)
-    if mt ~= xyd.MapType.KINGDOM then
-      local pressed = false
-      pcall(function()
-        local mw = xyd.WindowManager.get():getWindow("main_window")
-        if mw and mw.onClickBtnMap then
-          mw:onClickBtnMap()
-          pressed = true
-        end
-      end)
-      log('attack: onClickBtnMap pressed=' .. tostring(pressed))
-      attackState = pressed and 'switching' or 'idle'
-      attackStartedAt = Time.time
-      status(pressed and 'ATTACK: to world map...' or 'ATTACK: need world map')
-      return
-    end
-
-    xyd.WindowManager.get():openWindow("search_mon_res_window")
-    attackState = 'opening'
-    attackStartedAt = Time.time
-    status('ATTACK: opening search...')
-  end)
-  if not ok then log('attack error: ' .. tostring(err)) end
-end
-
+-- Обработчик события поиск монстра
 local function onFindMonster(event)
   -- цель для цикла криминала
   if findPending then
@@ -793,6 +651,7 @@ local function onFindMonster(event)
       findPending = nil
       log('GATHER find result: has=' .. tostring(has) .. ' x=' .. tostring(x) .. ' y=' .. tostring(y))
       if has and x and y then
+        GATHER_LEVEL = nil
         gatherAwaitPoint = { x = x, y = y, at = Time.time }
         pcall(function()
           local msg = messages_pb.get_single_point_info_req()
@@ -805,8 +664,19 @@ local function onFindMonster(event)
         end)
         log('GATHER: await point ' .. tostring(x) .. ',' .. tostring(y))
       else
-        log('GATHER: has=false -> stop')
-        stopMining('свободных точек нет', true)
+        local gl = GATHER_LAST
+        if gl and (gl.level or 0) > 1 then
+          log('GATHER: no point at lv ' .. tostring(gl.level) .. ' -> lower')
+          saveStatus('mining', true,
+            T('status.mining.searching', resName(gl.rtype), tostring(gl.level - 1)), 'running')
+          doGatherRes(gl.rtype, gl.level - 1)
+        else
+          log('GATHER: has=false -> stop')
+          local rng = (gl and gl.startLevel and gl.startLevel > 1)
+            and ('1-' .. tostring(gl.startLevel)) or '1'
+          local rn = resName(gl and gl.rtype or 0)
+          stopMining(T('status.mining.no_point', rn, rng), true)
+        end
       end
       return
     end
@@ -828,7 +698,7 @@ local function onFindMonster(event)
             criminalSentCount),
         'success')
     else
-      saveStatus('criminal', false, 'нет целей', 'error')
+      saveStatus('criminal', false, T('status.criminal.none'), 'error')
     end
     log('CRIMINAL: stop, no target from search (sent=' .. tostring(criminalSentCount) .. ')')
     criminalSentCount = 0
@@ -860,6 +730,7 @@ end
 
 -- ===== подробный трейс (для разбора цепочки атаки) =====
 local midNames = nil
+-- Возвращает имя события по его id.
 local function midName(mid)
   if not midNames then
     midNames = {}
@@ -872,6 +743,7 @@ local function midName(mid)
   return midNames[mid] or tostring(mid)
 end
 
+-- Выводит в лог сообщение сервера.
 local function dumpMsg(msg)
   if not msg then return '' end
   local parts = {}
@@ -922,11 +794,13 @@ local lastAttackPoint = nil
 
 -- ????????? ?????? ?????? ??????: ??????????/???????/???????/??????? (1201-1204) ? ??????? (1211-1212)
 local ARMY_ALLOWED = { ['1201'] = true, ['1202'] = true, ['1203'] = true, ['1204'] = true, ['1211'] = true, ['1212'] = true }
+-- Проверяет combat армию
 local function isCombatArmy(id)
   local p4 = string.sub(tostring(id), 1, 4)
   return ARMY_ALLOWED[p4] == true
 end
 
+-- Отправляет атаку прямой
 local function sendAttackDirect(x, y, monsterID)
   -- отправка строго по эталону: to_x, to_y, army_list{table_id, army_num}
   -- количество = (свободные войска) / (свободные линии марша),
@@ -1031,7 +905,7 @@ local function sendAttackDirect(x, y, monsterID)
         .. ' units=' .. total .. ' types=' .. types .. ' (per line ' .. cap .. ')'
         .. ' ids=' .. table.concat(ids, ','))
     xyd.Backend.get():request(xyd.mid.MARCH_TO_MONSTER, msg)
-    saveStatus('criminal', true, 'марш отправлен', 'running')
+    saveStatus('criminal', true, T('status.criminal.marching'), 'running')
     criminalMarchAt = Time.time
     log('STATUS: criminal march sent')
   end)
@@ -1123,13 +997,14 @@ local function buildDefaultArmy()
   return result, total
 end
 
+-- Отправляет default атаку
 local function sendDefaultAttack(x, y, monsterID)
   local ok, err = pcall(function()
     local tili, need = 0, 0
     pcall(function() tili = playerModel():getTili() end)
     pcall(function() need = xyd.tables.monster:getUsedPower(monsterID or 0) end)
     if need and need > 0 and tili < need then
-      saveStatus('criminal', false, 'нет энергии ' .. tostring(tili) .. '/' .. tostring(need), 'error')
+      saveStatus('criminal', false, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'error')
       log('ATK-DEF: low energy ' .. tostring(tili) .. '/' .. tostring(need))
       return
     end
@@ -1138,7 +1013,7 @@ local function sendDefaultAttack(x, y, monsterID)
     if #army == 0 then
       status('ATK-DEF: no troops')
       log('ATK-DEF: свободных войск нет')
-      saveStatus('criminal', false, 'нет свободных войск', 'error')
+      saveStatus('criminal', false, T('status.criminal.no_troops'), 'error')
       return
     end
 
@@ -1171,13 +1046,14 @@ local function sendDefaultAttack(x, y, monsterID)
   if not ok then log('ATK-DEF error: ' .. tostring(err)) end
 end
 
+-- Отправляет formation атаку
 local function sendFormationAttack(x, y, monsterID, fid)
   local ok, err = pcall(function()
     local tili, need = 0, 0
     pcall(function() tili = playerModel():getTili() end)
     pcall(function() need = xyd.tables.monster:getUsedPower(monsterID or 0) end)
     if need and need > 0 and tili < need then
-      saveStatus('criminal', false, 'нет энергии ' .. tostring(tili) .. '/' .. tostring(need), 'error')
+      saveStatus('criminal', false, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'error')
       log('ATK-F1: low energy ' .. tostring(tili) .. '/' .. tostring(need))
       return
     end
@@ -1186,7 +1062,7 @@ local function sendFormationAttack(x, y, monsterID, fid)
     if #army == 0 then
       status('ATK-F1: no troops')
       log('ATK-F1: пусто — свободных войск из формирования 1 нет')
-      saveStatus('criminal', false, 'нет свободных войск (формирование 1)', 'error')
+      saveStatus('criminal', false, T('status.criminal.no_troops_f1'), 'error')
       return
     end
 
@@ -1226,6 +1102,7 @@ local ATTACK_SCAN_AREAS = {
 local attackCandidates = {}
 local attackAreaIdx = 0
 
+-- Сканирует следующую область карты.
 local function scanNextArea()
   attackAreaIdx = attackAreaIdx + 1
   if attackAreaIdx > #ATTACK_SCAN_AREAS then
@@ -1248,6 +1125,7 @@ local function scanNextArea()
   return true
 end
 
+-- Выполняет атаку прямой
 local function doAttackDirect()
   lastRetryDone = false
   if attackScanState == 'scanning' and Time.time - attackScanAt < 10 then
@@ -1289,6 +1167,7 @@ local function logResPoints(points, tag)
   end)
 end
 
+-- Обработчик события поверхность информацию
 local function onSurfaceInfo(event)
   pcall(function()
     local pr = event and event.params
@@ -1358,7 +1237,7 @@ local function onSurfaceInfo(event)
             criminalSentCount),
               'success')
           else
-            saveStatus('criminal', false, 'нет целей', 'error')
+            saveStatus('criminal', false, T('status.criminal.none'), 'error')
           end
           log('CRIMINAL: stop, no target (sent=' .. tostring(criminalSentCount) .. ')')
           criminalSentCount = 0
@@ -1552,6 +1431,7 @@ local function dumpProto(v, depth)
   return "{" .. table.concat(parts, ",") .. "}"
 end
 
+-- Пишет запись в network_log.txt.
 local function netLog(kind, name, value)
   pcall(function()
     local line = os.date("%H:%M:%S") .. " " .. kind .. " " .. tostring(name)
@@ -1632,6 +1512,7 @@ end
 -- ЛОГ УВЕДОМЛЕНИЙ: окна и их тексты
 local UILOG = "/sdcard/Android/data/com.yottagames.hdfy/files/uilog.txt"
 
+-- Пишет событие интерфейса в uilog.txt.
 local function uilog(kind, name, texts, extra)
   if QUIET_START and kind ~= "READY" then return end
   pcall(function()
@@ -1649,6 +1530,7 @@ local function uilog(kind, name, texts, extra)
   end)
 end
 
+-- Проверяет notify окно
 local function isNotifyWindow(nm)
   local n = string.lower(tostring(nm or ""))
   local list = {
@@ -1662,6 +1544,7 @@ local function isNotifyWindow(nm)
   return false
 end
 
+-- Выводит тексты открытого окна.
 local function dumpWindowTexts(nm)
   local texts = {}
   pcall(function()
@@ -1682,204 +1565,15 @@ local function dumpWindowTexts(nm)
   return texts
 end
 
--- ДАМП ТАБЛИЦ: список xyd.tables + примеры id
-local function dumpTables()
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/tables_dump.txt", "w")
-  if not f then
-    log('dumpTables: cannot open file')
-    return
-  end
-  local names = {}
-  pcall(function()
-    for k in pairs(xyd.tables) do
-      table.insert(names, tostring(k))
-    end
-  end)
-  table.sort(names)
-  f:write("TABLES=" .. tostring(#names) .. "\n")
-  for _, name in ipairs(names) do
-    local line = "TABLE " .. name
-    local tb = nil
-    pcall(function() tb = xyd.tables[name] end)
-    if tb then
-      local ids = nil
-      pcall(function()
-        if tb.getIDs then ids = tb:getIDs() end
-      end)
-      if ids and type(ids) == "table" then
-        line = line .. " ids=" .. tostring(#ids)
-        local samples = {}
-        for i = 1, math.min(#ids, 6) do
-          local id = ids[i]
-          local nm, lv = nil, nil
-          pcall(function() if tb.getName then nm = tb:getName(id) end end)
-          pcall(function() if tb.getLevel then lv = tb:getLevel(id) end end)
-          table.insert(samples, tostring(id) .. ":" .. tostring(nm) .. "@" .. tostring(lv))
-        end
-        line = line .. " sample=[" .. table.concat(samples, ",") .. "]"
-      end
-    else
-      line = line .. " (nil)"
-    end
-    f:write(line .. "\n")
-  end
-  f:close()
-  log('dumpTables: ok, tables=' .. tostring(#names))
-end
 
--- ДАМП: строка id=1006 во всех таблицах (поля)
-local function dumpRow1006()
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/row1006_dump.txt", "w")
-  if not f then return end
-  local names = {}
-  pcall(function()
-    for k in pairs(xyd.tables) do table.insert(names, tostring(k)) end
-  end)
-  table.sort(names)
-  for _, name in ipairs(names) do
-    local tb = nil
-    pcall(function() tb = xyd.tables[name] end)
-    if tb then
-      local ids = nil
-      pcall(function() if tb.getIDs then ids = tb:getIDs() end end)
-      if ids and type(ids) == "table" then
-        local has = false
-        for _, id in ipairs(ids) do
-          if tostring(id) == "1006" then has = true break end
-        end
-        if has then
-          f:write("== TABLE " .. name .. "\n")
-          local keys = nil
-          pcall(function() keys = tb.data_ and tb.data_.keys end)
-          if keys then
-            for key, idx in pairs(keys) do
-              local val = nil
-              pcall(function() val = tb:getRawData(1006, key) end)
-              f:write("  " .. tostring(key) .. " = " .. tostring(val) .. "\n")
-            end
-          else
-            f:write("  (no keys)\n")
-          end
-        end
-      end
-    end
-  end
-  f:close()
-  log('dumpRow1006: ok')
-end
 
--- ДАМП ИНВЕНТАРЯ: все предметы (id, кол-во, тип, имя)
-function dumpEnergyItems()   -- глобальная (лимит локальных)
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/energy_items.json", "w")
-  if not f then return end
-  local parts = {}
-  pcall(function()
-    local it = xyd.tables.item
-    for id = 21000000, 21000999 do
-      local nm = ""
-      pcall(function() nm = it:getName(id) end)
-      local tr = _G.__ or _G._
-      if type(tr) == "function" then pcall(function() nm = tr(nm) end) end
-      local low = tostring(nm or ""):lower()
-      if low:find("энерг") or low:find("energy") then
-        nm = tostring(nm):gsub('"', "'")
-        table.insert(parts, string.format('{"id":%s,"name":"%s"}', tostring(id), nm))
-      end
-    end
-  end)
-  f:write('{"energy_items":[' .. table.concat(parts, ",") .. ']}')
-  f:close()
-  log('dumpEnergyItems: ' .. tostring(#parts))
-end
 
-local function dumpInventory()
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/inventory_dump.json", "w")
-  if not f then log('dumpInventory: cannot open') return end
-  local parts = {}
-  pcall(function()
-    local bp = playerModel():getBackpack()
-    for _, v in ipairs(bp.items_ or {}) do
-      local id = tonumber(v.itemID) or 0
-      local num = tonumber(v.itemNum) or 0
-      local nm, tp = "", 0
-      pcall(function()
-        nm = xyd.tables.item:getName(id)
-        local okTr, tr = pcall(function() return __(nm) end)
-        if okTr and tr and tr ~= "" then nm = tr end
-      end)
-      pcall(function() tp = xyd.tables.item:getType(id) end)
-      nm = tostring(nm or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', ' ')
-      table.insert(parts, string.format('{"id":%d,"num":%d,"type":%s,"name":"%s"}',
-        id, num, tostring(tp or 0), nm))
-    end
-  end)
-  f:write('{"items":[' .. table.concat(parts, ",") .. ']}')
-  f:close()
-  log('dumpInventory: items=' .. tostring(#parts))
-end
 
--- ДАМП УСИЛЕНИЙ: по категориям - здания и остаток удвоения
-local function dumpDoubles()
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/double_dump.json", "w")
-  if not f then log('dumpDoubles: cannot open') return end
-  local parts = {}
-  local conf = {
-    { item = 21000001, cat = xyd.CityBuildingType.LOGGING_FIELD, name = "Карго" },
-    { item = 21000002, cat = xyd.CityBuildingType.FARM_LAND, name = "Наличные" },
-    { item = 21000003, cat = xyd.CityBuildingType.IRON_ORE_FIELD, name = "Амуниция" },
-    { item = 21000004, cat = xyd.CityBuildingType.MITHRIL_FIELD, name = "Металл" },
-    { item = 21057228, cat = xyd.CityBuildingType.CHIP_FACTORY, name = "Чипы" },
-    { item = 21060448, cat = xyd.CityBuildingType.CIVI_BANK, name = "Civi банк 1" },
-    { item = 21060879, cat = xyd.CityBuildingType.CIVI_BANK, name = "Civi банк 2" },
-  }
-  pcall(function()
-    local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
-    local now = xyd.getServerTime()
-    for _, d in ipairs(conf) do
-      local items, cnt = {}, 0
-      pcall(function()
-        local infos = bm:getBuildingInfosByCategory(d.cat) or {}
-        for _, info in ipairs(infos) do
-          local bid = 0
-          pcall(function() bid = info:getID() end)
-          local endT = nil
-          pcall(function() endT = info:getDoubleEndTime() end)
-          local remain = 0
-          if endT and endT > now then remain = endT - now end
-          cnt = cnt + 1
-          local tid, lvl, st, nm = 0, 0, -1, ""
-          pcall(function() tid = info:getTableID() end)
-          pcall(function() lvl = info:getLevel() end)
-          pcall(function() st = info:getStatus() end)
-          pcall(function()
-            nm = xyd.tables.buildings:getName(tid)
-            local okT, tr = pcall(function() return __(nm) end)
-            if okT and tr and tr ~= "" then nm = tr end
-          end)
-          nm = tostring(nm or ""):gsub('"', "'")
-          tid = tonumber(tid) or 0
-          lvl = tonumber(lvl) or 0
-          st = tonumber(st) or -1
-          table.insert(items, string.format(
-            '{"id":%d,"remain":%d,"tid":%d,"lvl":%d,"status":%d,"name":"%s"}',
-            bid, remain, tid, lvl, st, nm))
-        end
-      end)
-      local okCat, errCat = pcall(function()
-        table.insert(parts, string.format(
-          '{"item":%d,"cat":%d,"name":"%s","count":%d,"buildings":[%s]}',
-          d.item, d.cat, d.name, cnt, table.concat(items, ",")))
-      end)
-      if not okCat then log('dumpDoubles cat=' .. tostring(d.name) .. ' err=' .. tostring(errCat)) end
-    end
-  end)
-  f:write('{"doubles":[' .. table.concat(parts, ",") .. ']}')
-  f:close()
-  log('dumpDoubles: cats=' .. tostring(#parts))
-end
+
 
 -- ===== УСИЛЕНИЯ ПРОИЗВОДСТВА (двойное производство) =====
 local BUFF_ITEMS = nil
+-- Возвращает усиление предметы
 local function getBuffItems()
   if BUFF_ITEMS then return BUFF_ITEMS end
   BUFF_ITEMS = {
@@ -1896,6 +1590,7 @@ end
 local buffPending = nil
 local buffsDone = false
 
+-- Собирает план усилений по зданиям.
 local function collectBuffPlan(st)
   local plan, missing, haveMap = {}, {}, {}
   local bm = nil
@@ -1979,15 +1674,17 @@ local function collectFreeSet()
   return set
 end
 
+-- Формирует текст о недостающих предметах.
 local function missingText(missing)
   local parts = {}
   for _, m in ipairs(missing) do
     table.insert(parts, string.format('%s: нужно %d, есть %d',
       tostring(m.name), m.need, m.have))
   end
-  return table.concat(parts, '; ')
+  return table.concat(parts, '\n')
 end
 
+-- Тик: усиления
 local function doBuffsTick(st)
   if not botFlagExists() then buffsDone = false; buffPending = nil; return end
   if not st or st.buffs ~= true then buffsDone = false; buffPending = nil; return end
@@ -2004,11 +1701,10 @@ local function doBuffsTick(st)
     if left == 0 then
       if buffPending.missing ~= "" then
         saveStatus('buffs', false,
-          'частично: усилено ' .. tostring(buffPending.sent)
-          .. ' · не хватило: ' .. buffPending.missing, 'error')
+          T('status.buffs.partial', tostring(buffPending.sent), buffPending.missing), 'error')
       else
         saveStatus('buffs', true,
-          'выполнено: усилено зданий ' .. tostring(buffPending.sent), 'success')
+          T('status.buffs.done', tostring(buffPending.sent)), 'success')
       end
       log('BUFFS: done sent=' .. tostring(buffPending.sent) .. ' left=0')
       buffsDone = true
@@ -2016,7 +1712,7 @@ local function doBuffsTick(st)
     elseif Time.time - buffPending.at > 15 then
       local txt = 'не подтверждено: без усиления ' .. tostring(left) .. ' зданий'
       if buffPending.missing ~= "" then
-        txt = txt .. ' · не хватило: ' .. buffPending.missing
+        txt = txt .. '\nне хватило:\n' .. buffPending.missing
       end
       saveStatus('buffs', false, txt, 'error')
       log('BUFFS: not confirmed left=' .. tostring(left))
@@ -2024,7 +1720,7 @@ local function doBuffsTick(st)
       buffPending = nil
     else
       saveStatus('buffs', true,
-        'отправлено ' .. tostring(buffPending.sent) .. ', ждём подтверждения', 'running')
+        T('status.buffs.waiting', tostring(buffPending.sent)), 'running')
     end
     return
   end
@@ -2046,10 +1742,10 @@ local function doBuffsTick(st)
 
   if #doPlan == 0 then
     if missTxt ~= "" then
-      saveStatus('buffs', false, 'не хватает предметов: ' .. missTxt, 'error')
+      saveStatus('buffs', false, T('status.buffs.no_items', missTxt), 'error')
       log('BUFFS: no items: ' .. missTxt)
     else
-      saveStatus('buffs', true, 'все выбранные здания уже усилены', 'success')
+      saveStatus('buffs', true, T('status.buffs.all'), 'success')
       log('BUFFS: nothing to do (all boosted)')
     end
     buffsDone = true
@@ -2072,7 +1768,7 @@ local function doBuffsTick(st)
   end
   buffPending = { at = Time.time, sent = sent, bids = bids, missing = missTxt }
   saveStatus('buffs', true,
-    'отправлено ' .. tostring(sent) .. ' усилений, ждём подтверждения', 'running')
+    T('status.buffs.sent_list', tostring(sent)), 'running')
   log('BUFFS: sent ' .. tostring(sent) .. ' of ' .. tostring(#plan)
       .. ' missing=' .. missTxt)
 end
@@ -2084,6 +1780,7 @@ local VIP_ITEMS = {
   { id = 21040004, sec = 1800,  name = "30 минут VIP" },
 }
 
+-- Форматирует dur
 local function fmtDur(sec)
   sec = math.max(0, math.floor(tonumber(sec) or 0))
   local d = math.floor(sec / 86400)
@@ -2104,6 +1801,7 @@ local vipRenewText = ""
 local vipSignReqAt = nil
 local vipTarget = 0
 
+-- Тик: VIP
 local function doVipTick(st)
   if not botFlagExists() then
     vipDone = false; vipSignAt = nil; vipRenewAt = nil
@@ -2128,7 +1826,7 @@ local function doVipTick(st)
     if signed then
       local days = 0
       pcall(function() days = p:getCurVipSignDays() or 0 end)
-      vipSignText = "VIP очки собраны ранее (серия " .. tostring(days) .. " дн.)"
+      vipSignText = T("status.vip.signed_before", tostring(days))
       vipSignDone = true
       log('VIP: already signed today')
     elseif not vipSignReqAt then
@@ -2138,14 +1836,14 @@ local function doVipTick(st)
       end)
       vipSignReqAt = Time.time
       log('VIP: sign request sent ok=' .. tostring(ok))
-      saveStatus('vip', true, 'собираю VIP очки…', 'running')
+      saveStatus('vip', true, T('status.vip.signing'), 'running')
       return
     elseif Time.time - vipSignReqAt > 8 then
-      vipSignText = "VIP очки собраны"
+      vipSignText = T("status.vip.signed")
       vipSignDone = true
       log('VIP: sign sent (not confirmed by data)')
     else
-      saveStatus('vip', true, 'собираю VIP очки…', 'running')
+      saveStatus('vip', true, T('status.vip.signing'), 'running')
       return
     end
   elseif st.vip_daily_sign ~= true then
@@ -2161,23 +1859,23 @@ local function doVipTick(st)
     -- ждём подтверждения продления
     if vipRenewAt then
       if endT >= vipTarget then
-        vipRenewText = "VIP продлён: активен " .. fmtDur(endT - now)
+        vipRenewText = T("status.vip.renewed", fmtDur(endT - now))
         vipRenewDone = true
         vipRenewAt = nil
         log('VIP: renew confirmed, end=' .. tostring(endT))
       elseif Time.time - vipRenewAt > 12 then
-        vipRenewText = "VIP активен " .. fmtDur(endT - now) .. " (продление не подтверждено)"
+        vipRenewText = T("status.vip.active_renew_unconfirmed", fmtDur(endT - now))
         vipRenewDone = true
         vipRenewAt = nil
         log('VIP: renew not confirmed')
       else
-        saveStatus('vip', true, 'продление VIP: ждём подтверждения', 'running')
+        saveStatus('vip', true, T('status.vip.renew_wait'), 'running')
         return
       end
     else
       local rest = endT - now
       if rest > 86400 then
-        vipRenewText = "VIP активен на " .. fmtDur(rest)
+        vipRenewText = T("status.vip.active_time", fmtDur(rest))
         vipRenewDone = true
         log('VIP: active ' .. fmtDur(rest))
       else
@@ -2218,7 +1916,7 @@ local function doVipTick(st)
           log('VIP: use item ' .. tostring(it.id) .. ' x' .. tostring(it.count))
         end
         vipRenewAt = Time.time
-        saveStatus('vip', true, 'продлеваю VIP на ' .. fmtDur(sum) .. '…', 'running')
+        saveStatus('vip', true, T('status.vip.renewing', fmtDur(sum)), 'running')
         return
       end
     end
@@ -2242,6 +1940,7 @@ end
 -- ===== КЛАН: инвестиции в рекомендованные технологии =====
 CLAN = { done = false, sent = 0, at = nil, max = 30, reqAt = 0, reqCount = 0, noRes = false, firstReqAt = nil }
 
+-- Возвращает остаток ресурсов для инвестиций.
 function clanResHave(resID)
   local have = 0
   pcall(function()
@@ -2259,6 +1958,7 @@ function clanResHave(resID)
   return have
 end
 
+-- Выбирает позицию для инвестиций.
 function clanPick(am, ai, st)
   local cats = {}
   pcall(function() cats = ai:getSortedRecommendCategory() end)
@@ -2323,6 +2023,7 @@ end
 -- ожидание свободных линий криминала (не больше 3 минут)
 CRIM_LINES_WAIT = { at = nil }
 
+-- Тик: клан
 function doClanTick(st)
   if not botFlagExists() then CLAN.done = false; CLAN.sent = 0; CLAN.at = nil; CLAN.reqCount = 0; CLAN.reqAt = 0; CLAN.firstReqAt = nil; CLAN.noRes = false; CLAN.limitReached = false; CLAN.newAlliance = false; return end
   if not st or st.clan ~= true or st.clan_invest ~= true then
@@ -2348,7 +2049,7 @@ function doClanTick(st)
   end
 
   if CLAN.newAlliance then
-    saveStatus('clan', false,
+    saveStatus('clan_invest', false,
       'новый клан: пожертвования недоступны первые 4 часа после вступления', 'error')
     log('CLAN: stop, new alliance')
     CLAN.done = true
@@ -2356,7 +2057,7 @@ function doClanTick(st)
   end
 
   if CLAN.limitReached then
-    saveStatus('clan', true,
+    saveStatus('clan_invest', true,
       'лимит инвестиций исчерпан (4 часа) · сделано ' .. tostring(CLAN.sent), 'success')
     log('CLAN: stop, limit reached')
     CLAN.done = true
@@ -2364,7 +2065,7 @@ function doClanTick(st)
   end
 
   if CLAN.at and Time.time - CLAN.at < 1.5 then
-    saveStatus('clan', true, 'инвестиции: отправлено ' .. tostring(CLAN.sent) .. ', ждём', 'running')
+    saveStatus('clan_invest', true, T('status.clan.invest_sent', tostring(CLAN.sent)), 'running')
     return
   end
   CLAN.at = nil
@@ -2375,7 +2076,7 @@ function doClanTick(st)
     ai = am.aiTechInfo_
   end)
   if not am or not ai then
-    saveStatus('clan', false, 'нет данных альянса', 'error')
+    saveStatus('clan_invest', false, T('status.clan.no_data'), 'error')
     CLAN.done = true
     return
   end
@@ -2384,7 +2085,7 @@ function doClanTick(st)
   local aiID = 0
   pcall(function() aiID = tonumber(am:getAiID()) or 0 end)
   if aiID == 0 then
-    saveStatus('clan', false, 'не в клане', 'error')
+    saveStatus('clan_invest', false, T('status.clan.not_in'), 'error')
     log('CLAN: not in alliance (aiID=0)')
     CLAN.done = true
     return
@@ -2405,14 +2106,14 @@ function doClanTick(st)
       log('CLAN: request tech info #' .. tostring(CLAN.reqCount))
     end
     if (CLAN.reqCount or 0) >= 3 and Time.time - (CLAN.firstReqAt or 0) > 10 then
-      saveStatus('clan', false, 'нет рекомендованных инвестиций', 'error')
+      saveStatus('clan_invest', false, T('status.clan.no_recommended'), 'error')
       log('CLAN: no recommendations after 3 requests')
       CLAN.done = true
       CLAN.firstReqAt = nil
       CLAN.reqCount = 0
       CLAN.reqAt = 0
     else
-      saveStatus('clan', true, 'получаю данные клана…', 'running')
+      saveStatus('clan_invest', true, T('status.clan.loading'), 'running')
     end
     return
   end
@@ -2425,12 +2126,12 @@ function doClanTick(st)
       log('CLAN: no target, dump saved')
     end
     if CLAN.sent > 0 then
-      saveStatus('clan', true, 'выполнено: инвестиций ' .. tostring(CLAN.sent), 'success')
+      saveStatus('clan_invest', true, T('status.clan.invest_done', tostring(CLAN.sent)), 'success')
     elseif CLAN.noRes then
-      saveStatus('clan', false, 'нет ресурсов для инвестирования', 'error')
+      saveStatus('clan_invest', false, T('status.clan.no_res'), 'error')
       log('CLAN: no resources for donate')
     else
-      saveStatus('clan', false, 'нет рекомендованных инвестиций', 'error')
+      saveStatus('clan_invest', false, T('status.clan.no_recommended'), 'error')
       log('CLAN: no recommended donations')
     end
     CLAN.done = true
@@ -2444,14 +2145,14 @@ function doClanTick(st)
       xyd.Backend.get():request(xyd.mid.GET_DONATE_GEAR_NEED, msg)
     end)
     CLAN.at = Time.time
-    saveStatus('clan', true, 'инвестиции: запрашиваю данные…', 'running')
+    saveStatus('clan_invest', true, T('status.clan.loading'), 'running')
     return
   end
 
   local rest = -1
   pcall(function() rest = ai:getRestDonateTimes() end)
   if rest == 0 then
-    saveStatus('clan', true,
+    saveStatus('clan_invest', true,
       'лимит инвестиций исчерпан (4 часа) · сделано ' .. tostring(CLAN.sent), 'success')
     log('CLAN: stop, rest donate times = 0')
     CLAN.done = true
@@ -2471,95 +2172,32 @@ function doClanTick(st)
     log('CLAN: donate tech=' .. tostring(techID) .. ' type=' .. tostring(kind)
         .. ' active=' .. tostring(isActive))
     if CLAN.sent >= CLAN.max then
-      saveStatus('clan', true, 'выполнено: инвестиций ' .. tostring(CLAN.sent), 'success')
+      saveStatus('clan_invest', true, T('status.clan.invest_done', tostring(CLAN.sent)), 'success')
       CLAN.done = true
     else
-      saveStatus('clan', true, 'инвестирую (тип ' .. tostring(kind) .. '), всего ' .. tostring(CLAN.sent), 'running')
+      saveStatus('clan_invest', true, T('status.clan.investing', tostring(kind), tostring(CLAN.sent)), 'running')
     end
   else
-    saveStatus('clan', false, 'ошибка отправки инвестиции', 'error')
+    saveStatus('clan_invest', false, T('status.clan.invest_err'), 'error')
     CLAN.done = true
   end
 end
 
--- ДАМП КЛАНА: рекомендации, донат-данные
-function dumpClan()
-  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/clan_dump.json", "w")
-  if not f then return end
-  local parts = {}
-  pcall(function()
-    local am = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_ALLIANCE)
-    local ai = am.aiTechInfo_
-    local cats = {}
-    pcall(function() cats = ai:getSortedRecommendCategory() end)
-    local rec = {}
-    pcall(function()
-      for k, v in pairs(ai.aiTechRecommendCate_ or {}) do
-        table.insert(rec, '{"key":"' .. tostring(k) .. '"}')
-      end
-    end)
-    table.insert(parts, '{"recommend":[' .. table.concat(rec, ",") .. ']}')
-    -- что лежит в canDonateTechs_ и activeSkills_
-    local cd = {}
-    pcall(function()
-      for tid, t in pairs(ai.canDonateTechs_ or {}) do
-        table.insert(cd, string.format('{"tech":%d,"stage":%s,"progress":%s}',
-          tid, tostring(t.stage or 0), tostring(t.progress or 0)))
-      end
-    end)
-    table.insert(parts, '{"canDonate":[' .. table.concat(cd, ",") .. ']}')
-    local sk = {}
-    pcall(function()
-      for c, v in pairs(ai.activeSkills_ or {}) do
-        table.insert(sk, string.format('{"cat":%s,"skill":%s}', tostring(c), tostring(v.skillID)))
-      end
-    end)
-    table.insert(parts, '{"activeSkills":[' .. table.concat(sk, ",") .. ']}')
-    local ft = 0
-    pcall(function() for _ in pairs(ai.finishedTechs_ or {}) do ft = ft + 1 end end)
-    table.insert(parts, string.format('{"finished":%d,"techPoints":%s}', ft, tostring(ai.aiTechPoints_)))
-    for _, key in ipairs(cats or {}) do
-      local isActive = key:find("_1") ~= nil
-      local base = key:gsub("_[01]$", "")
-      base = tonumber(base) or base
-      local techID, can, gear = nil, false, nil
-      pcall(function() techID = am:getTechIDByCategory(base) end)
-      pcall(function() can = ai:canDonateCategory(base) ~= nil end)
-      pcall(function() gear = ai:getDonateGear(techID, isActive) end)
-      local gs = {}
-      if gear then
-        for i = 1, 3 do
-          local g = gear[i]
-          if g and g.resID then
-            table.insert(gs, string.format('{"kind":%d,"resID":%d,"resNum":%d}', i, g.resID, g.resNum or 0))
-          else
-            table.insert(gs, string.format('{"kind":%d}', i))
-          end
-        end
-      end
-      table.insert(parts, string.format(
-        '{"cate":"%s","base":"%s","techID":%s,"can":%s,"gear":[%s]}',
-        tostring(key), tostring(base), techID and tostring(techID) or "null",
-        tostring(can), table.concat(gs, ",")))
-    end
-  end)
-  f:write('{"clan":[' .. table.concat(parts, ",") .. ']}')
-  f:close()
-  log('dumpClan done')
-end
 
 -- ===== СОВМЕСТНЫЕ ЗАДАНИЯ (Сокровища альянса) =====
 CLAN_ASSIST = { done = false, sent = 0, at = nil, infoAt = nil,
                 reqCount = 0, firstReqAt = nil, max = 20, skip = {} }
 
+-- Отмечает совместное задание выполненным.
 function clanAssistDone(action, extra)
   CLAN_ASSIST.sent = CLAN_ASSIST.sent + 1
   CLAN_ASSIST.at = Time.time
   log('CLAN_ASSIST: ' .. tostring(action) .. ' ' .. tostring(extra))
-  saveStatus('clan', true, 'совместные: ' .. tostring(action) .. ' ('
+  saveStatus('clan_invest', true, 'совместные: ' .. tostring(action) .. ' ('
     .. tostring(CLAN_ASSIST.sent) .. ')', 'running')
 end
 
+-- Забирает награду за помощь в совместных.
 function clanAssistHelpReward(rewards, others)
   -- сначала награды из списка помощи (завершённые чужие сокровища)
   for key, info in pairs(others or {}) do
@@ -2604,6 +2242,7 @@ function clanAssistHelpReward(rewards, others)
   return false
 end
 
+-- Забирает личную награду совместных.
 function clanAssistSelfReward(myList)
   local now = xyd.getServerTime()
   for _, info in ipairs(myList or {}) do
@@ -2655,6 +2294,7 @@ function clanAssistSelfReward(myList)
   return false
 end
 
+-- Помогает другим в совместных заданиях.
 function clanAssistHelpOthers(at, others)
   local helpTimes = 0
   pcall(function() helpTimes = at:getHelpTimes() or 0 end)
@@ -2680,6 +2320,7 @@ function clanAssistHelpOthers(at, others)
   return false
 end
 
+-- Открывает список совместных заданий.
 function clanAssistOpenTask(at, list, st)
   local openTimes = 0
   pcall(function() openTimes = at:getOpenTimes() or 0 end)
@@ -2708,6 +2349,7 @@ function clanAssistOpenTask(at, list, st)
   return false
 end
 
+-- Тик: клан совместные задания
 function doClanAssistTick(st)
   if not botFlagExists() then
     CLAN_ASSIST.done = false; CLAN_ASSIST.sent = 0; CLAN_ASSIST.at = nil
@@ -2730,7 +2372,7 @@ function doClanAssistTick(st)
     aiID = tonumber(am:getAiID()) or 0
   end)
   if not am or aiID == 0 then
-    saveStatus('clan', false, 'не в клане', 'error')
+    saveStatus('clan_assist', false, T('status.clan.not_in'), 'error')
     CLAN_ASSIST.done = true
     return
   end
@@ -2740,7 +2382,7 @@ function doClanAssistTick(st)
     at = xyd.ModelManager.get():loadModel(xyd.ModelType.ALLIANCE_TREASURE)
   end)
   if not at then
-    saveStatus('clan', false, 'нет данных сокровищ альянса', 'error')
+    saveStatus('clan_assist', false, T('status.clan.no_treasure'), 'error')
     CLAN_ASSIST.done = true
     return
   end
@@ -2768,16 +2410,16 @@ function doClanAssistTick(st)
     end
     if (CLAN_ASSIST.reqCount or 0) >= 3
        and Time.time - (CLAN_ASSIST.firstReqAt or 0) > 10 then
-      saveStatus('clan', false, 'нет совместных заданий', 'error')
+      saveStatus('clan_assist', false, T('status.clan.joint_none'), 'error')
       CLAN_ASSIST.done = true
     else
-      saveStatus('clan', true, 'получаю совместные задания…', 'running')
+      saveStatus('clan_assist', true, T('status.clan.joint_loading'), 'running')
     end
     return
   end
 
   if CLAN_ASSIST.sent >= CLAN_ASSIST.max then
-    saveStatus('clan', true, 'совместные задания: выполнено действий '
+    saveStatus('clan_assist', true, 'совместные задания: выполнено действий '
       .. tostring(CLAN_ASSIST.sent), 'success')
     CLAN_ASSIST.done = true
     return
@@ -2794,7 +2436,7 @@ function doClanAssistTick(st)
   local cntMy, cntOthers, cntRew, cntList = #myList, 0, 0, #list
   for _ in pairs(others or {}) do cntOthers = cntOthers + 1 end
   for _ in pairs(rewards or {}) do cntRew = cntRew + 1 end
-  saveStatus('clan', true, string.format(
+  saveStatus('clan_assist', true, string.format(
     'совместные задания: нечего выполнять (мои %d, помощь %d, награды %d, список %d)',
     cntMy, cntOthers, cntRew, cntList), 'success')
   log('CLAN_ASSIST: nothing to do my=' .. cntMy .. ' others=' .. cntOthers
@@ -2802,6 +2444,7 @@ function doClanAssistTick(st)
   CLAN_ASSIST.done = true
 end
 
+-- Выводит в лог сокровища.
 function dumpTreasure()
   local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/treasure_dump.json", "w")
   if not f then return end
@@ -2809,6 +2452,7 @@ function dumpTreasure()
   pcall(function()
     local at = xyd.ModelManager.get():loadModel(xyd.ModelType.ALLIANCE_TREASURE)
     local now = xyd.getServerTime()
+    -- Преобразует таблицу в список.
     local function arr(t, fn)
       local p = {}
       for k, v in pairs(t or {}) do
@@ -2860,6 +2504,7 @@ end
 CLAN_HELP = { done = false, sent = 0, at = nil, infoAt = nil,
               reqCount = 0, firstReqAt = nil, max = 10 }
 
+-- Тик: клан помощь
 function doClanHelpTick(st)
   if not botFlagExists() then
     CLAN_HELP.done = false; CLAN_HELP.sent = 0; CLAN_HELP.at = nil
@@ -2880,7 +2525,7 @@ function doClanHelpTick(st)
     aiID = tonumber(am:getAiID()) or 0
   end)
   if not am or aiID == 0 then
-    saveStatus('clan', false, 'не в клане', 'error')
+    saveStatus('clan_help', false, T('status.clan.not_in'), 'error')
     CLAN_HELP.done = true
     return
   end
@@ -2906,16 +2551,16 @@ function doClanHelpTick(st)
     end
     if (CLAN_HELP.reqCount or 0) >= 3
        and Time.time - (CLAN_HELP.firstReqAt or 0) > 10 then
-      saveStatus('clan', true, 'помощь клану: нечего помогать', 'success')
+      saveStatus('clan_help', true, T('status.clan.help_none'), 'success')
       CLAN_HELP.done = true
     else
-      saveStatus('clan', true, 'помощь клану: получаю список…', 'running')
+      saveStatus('clan_help', true, T('status.clan.help_loading'), 'running')
     end
     return
   end
 
   if CLAN_HELP.sent >= CLAN_HELP.max then
-    saveStatus('clan', true, 'помощь клану: выполнено (' .. tostring(CLAN_HELP.sent) .. ')', 'success')
+    saveStatus('clan_help', true, T('status.clan.help_done', tostring(CLAN_HELP.sent)), 'success')
     CLAN_HELP.done = true
     return
   end
@@ -2930,12 +2575,13 @@ function doClanHelpTick(st)
   CLAN_HELP.sent = CLAN_HELP.sent + 1
   CLAN_HELP.at = Time.time
   log('CLAN_HELP: help all (pending=' .. tostring(num) .. ')')
-  saveStatus('clan', true, 'помощь клану: помогаю (' .. tostring(CLAN_HELP.sent) .. ')', 'running')
+  saveStatus('clan_help', true, T('status.clan.help_doing', tostring(CLAN_HELP.sent)), 'running')
 end
 
 -- ===== ПОДАРКИ КЛАНА (склад альянса) =====
 CLAN_GIFTS = { done = false, got = 0, at = nil, reqAt = nil, reqDone = false, tries = 0 }
 
+-- Тик: клан подарки
 function doClanGiftsTick(st)
   if not botFlagExists() then
     CLAN_GIFTS.done = false; CLAN_GIFTS.got = 0; CLAN_GIFTS.at = nil
@@ -2956,7 +2602,7 @@ function doClanGiftsTick(st)
     aiID = tonumber(am:getAiID()) or 0
   end)
   if not am or aiID == 0 then
-    saveStatus('clan', false, 'не в клане', 'error')
+    saveStatus('clan_gifts', false, T('status.clan.not_in'), 'error')
     CLAN_GIFTS.done = true
     return
   end
@@ -2964,7 +2610,7 @@ function doClanGiftsTick(st)
   local gf = nil
   pcall(function() gf = xyd.ModelManager.get():loadModel(xyd.ModelType.ALLIANCE_GIFT) end)
   if not gf then
-    saveStatus('clan', false, 'нет данных склада альянса', 'error')
+    saveStatus('clan_gifts', false, 'нет данных склада альянса', 'error')
     CLAN_GIFTS.done = true
     return
   end
@@ -2988,12 +2634,12 @@ function doClanGiftsTick(st)
         CLAN_GIFTS.reqDone = true
       end
       if CLAN_GIFTS.reqDone then
-        saveStatus('clan', true, 'подарки клана: нечего забирать', 'success')
+        saveStatus('clan_gifts', true, T('status.clan.gifts_none'), 'success')
         log('CLAN_GIFTS: done, no items (tries=' .. tostring(CLAN_GIFTS.tries) .. ')')
         CLAN_GIFTS.done = true
         return
       end
-      saveStatus('clan', true, 'подарки клана: проверяю склад…', 'running')
+      saveStatus('clan_gifts', true, T('status.clan.gifts_loading'), 'running')
       if not CLAN_GIFTS.dbgAt or Time.time - CLAN_GIFTS.dbgAt > 10 then
         CLAN_GIFTS.dbgAt = Time.time
         log('CLAN_GIFTS: tick cnt=0 tries=' .. tostring(CLAN_GIFTS.tries or 0)
@@ -3003,9 +2649,9 @@ function doClanGiftsTick(st)
       return
     end
     if CLAN_GIFTS.got > 0 then
-      saveStatus('clan', true, 'подарки клана: забрано ' .. tostring(CLAN_GIFTS.got), 'success')
+      saveStatus('clan_gifts', true, 'подарки клана: забрано ' .. tostring(CLAN_GIFTS.got), 'success')
     else
-      saveStatus('clan', true, 'подарки клана: нечего забирать', 'success')
+      saveStatus('clan_gifts', true, T('status.clan.gifts_none'), 'success')
     end
     CLAN_GIFTS.done = true
     return
@@ -3022,13 +2668,14 @@ function doClanGiftsTick(st)
     CLAN_GIFTS.got = CLAN_GIFTS.got + 1
     CLAN_GIFTS.at = Time.time
     log('CLAN_GIFTS: receive all (pending=' .. tostring(cnt) .. ')')
-    saveStatus('clan', true, 'подарки клана: забираю (' .. tostring(CLAN_GIFTS.got) .. ')', 'running')
+    saveStatus('clan_gifts', true, 'подарки клана: забираю (' .. tostring(CLAN_GIFTS.got) .. ')', 'running')
   else
-    saveStatus('clan', false, 'подарки клана: ошибка запроса', 'error')
+    saveStatus('clan_gifts', false, 'подарки клана: ошибка запроса', 'error')
     CLAN_GIFTS.done = true
   end
 end
 
+-- Оборачивает диспетчер событий (перехват).
 local function wrapDispatcher()
   pcall(function()
     local d = xyd.EventDispatcher.inner()
@@ -3074,6 +2721,25 @@ local function wrapDispatcher()
                   ec = p.error_code or p.code or (p.error and p.error.code)
                 end
                 log('ERR ' .. tostring(n) .. ' code=' .. tostring(ec))
+                pcall(function()
+                  log('ERR full: ' .. tostring(dumpProto(msg)))
+                  log('ERR obj type=' .. type(msg))
+                  local kv = {}
+                  for k, v in pairs(msg) do
+                    if k ~= "_listener" and k ~= "_parent_message" and k ~= "_message_descriptor" then
+                      table.insert(kv, tostring(k) .. "=" .. tostring(v))
+                    end
+                  end
+                  log('ERR keys: ' .. table.concat(kv, " , "))
+                  local okd, d = pcall(function()
+                    return msg._message_descriptor and msg._message_descriptor.name
+                  end)
+                  log('ERR desc: ' .. tostring(okd) .. ' ' .. tostring(d))
+                end)
+                pcall(function()
+                  TRAIN_LAST.errCode = tonumber(ec) or 0
+                  TRAIN_LAST.errAt = Time.time
+                end)
                 if ec == xyd.ErrorCode.CAN_NOT_DONATE
                    or tostring(ec) == '7032' or tostring(ec) == '7031' then
                   CLAN.limitReached = true
@@ -3177,6 +2843,10 @@ local function wrapDispatcher()
               local okU, dumpU = pcall(function() return dumpProto(msg) end)
               if okU then log('USE full: ' .. tostring(dumpU)) end
             end
+            if n:find('TRAIN_ARMY') or n:find('COLLECT_TRAIN') then
+              local okT, dumpT = pcall(function() return dumpProto(msg) end)
+              if okT then log('TRAIN full: ' .. tostring(dumpT)) end
+            end
             if n:find('SEARCH') or n:find('SURFACE') or n:find('POINT')
                or n:find('MONSTER') or n:find('MARCH') or n:find('GANG') or n:find('RESOURCE') or n:find('GATHER') or n:find('OCCUPY')
                or n:find('COLLECT') or n:find('DONATE') or n:find('VIP') or n:find('SIGN')
@@ -3202,6 +2872,7 @@ local function wrapDispatcher()
         local nm = tostring(name)
         if nm == "common_tip_window" or nm == "common_msg_window" then
           pcall(function() tipReadAt = Time.time end)
+          pcall(function() log("TIP PARAMS: " .. tostring(dumpProto(params))) end)
         end
         local res = origOpen(self, name, params, ...)
         if isNotifyWindow(nm) then
@@ -3296,6 +2967,7 @@ pickGatherArmyGame = function(needLoad)
   return out
 end
 
+-- Обработчик события одиночный точку
 local function onSinglePoint(event)
   pcall(function()
     local pr = event and event.params
@@ -3379,6 +3051,7 @@ local function onSinglePoint(event)
   if not ok then log('single err ' .. tostring(err)) end
 end
 
+-- Регистрирует обработчики событий игры.
 local function registerEvents()
   wrapDispatcher()
   pcall(function()
@@ -3386,7 +3059,7 @@ local function registerEvents()
     xyd.EventDispatcher.inner():addEventListener(xyd.event.GET_SINGLE_POINT_INFO, onSinglePoint)
     xyd.EventDispatcher.inner():addEventListener(xyd.event.FIND_MONSTER_OR_RESOURCE, onFindMonster)
   xyd.EventDispatcher.inner():addEventListener(xyd.event.GET_BUILDINGS_RESOURCE, function(e)
-    saveStatus('resources', true, 'собрано', 'success')
+    saveStatus('resources', true, RES_TEXT or 'собрано', 'success')
     log('STATUS: resources collected')
   end)
     log('events registered')
@@ -3407,6 +3080,7 @@ end
 
 local ACCOUNTS_LOG = '/sdcard/Android/data/com.yottagames.hdfy/files/accounts.log'
 local lastSavedAccount = nil
+-- Сохраняет account информацию
 local function saveAccountInfo()
   pcall(function()
     local pid = tostring(xyd.Global and xyd.Global.playerID or '')
@@ -3427,6 +3101,7 @@ local function saveAccountInfo()
 end
 
 
+-- Создаёт UI-элемент (панель мода).
 local function build()
   statusTable = {}
   statusUid = nil
@@ -3436,6 +3111,7 @@ local function build()
   return true
 end
 
+-- Обновляет состояние атаки/марша.
 local function pumpAttack()
   if marchReportAt and Time.time > marchReportAt then
     marchReportAt = nil
@@ -3598,26 +3274,6 @@ local function fmtTime(sec)
   return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
 end
 
-local function maxMarchRemain()
-  local mx = 0
-  pcall(function()
-    local mm = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_MARCH)
-    local all = nil
-    pcall(function() all = mm:getMarchAllInfos() end)
-    local now = xyd.getServerTime()
-    if all then
-      for _, info in pairs(all) do
-        local e = nil
-        pcall(function() e = info:getEndTime() end)
-        if e then
-          local r = tonumber(e) - now
-          if r and r > mx then mx = r end
-        end
-      end
-    end
-  end)
-  return mx
-end
 
 -- отправка марша по найденной цели (выбор состава как в цикле)
 sendCriminalMarch = function(x, y, monsterID)
@@ -3755,17 +3411,40 @@ sendGatherMarch = function(x, y, needLoad)
   if not ok then log('GATHER error: ' .. tostring(err)) end
 end
 
-local function doGather(rtype, level)
+GATHER_LEVEL = GATHER_LEVEL or nil   -- текущий уровень поиска (понижается при неудаче)
+
+-- Выполняет сбор ресурсов ресурс
+function doGatherRes(rtype, level)   -- глобальная: поиск ресурсной точки (не путать с doGather-scan)
   if not gameReady() then return end
-  local id = nil
-  pcall(function()
-    id = xyd.tables.gather:getIDByTypeAndLevel(rtype, level)
-  end)
-  if not id then
-    saveStatus('mining', false, 'нет точки: ' .. resName(rtype) .. ' ур.' .. tostring(level), 'error')
-    log('GATHER: no point type=' .. tostring(rtype) .. ' lv=' .. tostring(level))
+  GATHER_LEVEL = level
+  if not vipActive() then
+    saveStatus('mining', false, T('status.mining.vip'), 'error')
+    miningBlocked = true
     return
   end
+  -- авто-понижение уровня: ищем точку с level вниз до 1
+  local id, usedLevel = nil, nil
+  for lv = level, 1, -1 do
+    local cur = nil
+    pcall(function()
+      cur = xyd.tables.gather:getIDByTypeAndLevel(rtype, lv)
+    end)
+    if cur then
+      id = cur
+      usedLevel = lv
+      break
+    end
+  end
+  if not id then
+    local rng = (level > 1) and ('1-' .. tostring(level)) or tostring(level)
+    saveStatus('mining', false, T('status.mining.no_point', resName(rtype), rng), 'error')
+    log('GATHER: no point type=' .. tostring(rtype) .. ' levels 1-' .. tostring(level))
+    return
+  end
+  if usedLevel ~= level then
+    log('GATHER: level lowered ' .. tostring(level) .. ' -> ' .. tostring(usedLevel))
+  end
+  GATHER_LAST = { rtype = rtype, startLevel = level, level = usedLevel, id = id }
   findPending = { mid = id, kind = 'gather', at = Time.time }
   local ok, err = pcall(function()
     local msg = messages_pb.find_monster_or_resource_req()
@@ -3781,36 +3460,12 @@ local function doGather(rtype, level)
     return
   end
   if not miningBlocked then
-    saveStatus('mining', true, 'поиск: ' .. resName(rtype) .. ' ур.' .. tostring(level) .. '…', 'running')
+    saveStatus('mining', true, T('status.mining.searching', resName(rtype), tostring(level)), 'running')
   end
   log('GATHER: find type=' .. tostring(rtype) .. ' lv=' .. tostring(level) .. ' id=' .. tostring(id))
 end
 
-local function doGatherFarm6()
-  pcall(function() doGather(xyd.WorldResourceType.FOOD, 6) end)
-end
 
--- остаток до возврата самого долгого марша (любой тип: атака/грабёж/добыча)
-function allMarchRemain()
-  local mx = 0
-  pcall(function()
-    local mm = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_MARCH)
-    local all = nil
-    pcall(function() all = mm:getMarchAllInfos() end)
-    local now = xyd.getServerTime()
-    if all then
-      for _, info in pairs(all) do
-        local e = nil
-        pcall(function() e = info:getEndTime() end)
-        if e then
-          local r = tonumber(e) - now
-          if r and r > mx then mx = r end
-        end
-      end
-    end
-  end)
-  return mx
-end
 
 criminalRemain = function()
   local mx = 0
@@ -3834,6 +3489,7 @@ criminalRemain = function()
   return mx
 end
 
+-- Пытается use энергию предмет
 function tryUseEnergyItem()   -- глобальная (лимит локальных переменных)
   local want = { 21000067, 21000068, 21000069 }   -- 10 / 50 / 100 энергии
   local bp = nil
@@ -3865,6 +3521,20 @@ function tryUseEnergyItem()   -- глобальная (лимит локальн
   return false
 end
 
+-- Проверяет, активен ли VIP.
+function vipActive()   -- глобальная: активен ли VIP
+  local now = 0
+  pcall(function() now = tonumber(xyd.getServerTime()) or 0 end)
+  local endT = 0
+  pcall(function() endT = tonumber(playerModel():getVipEndTime()) or 0 end)
+  if endT == 0 then
+    -- данные VIP ещё не загрузились — не блокируем поиск
+    return true
+  end
+  return endT > now
+end
+
+-- Тик: криминал
 local function doCriminalTick(st)
   -- все функции работают только при включённом боте (файл bot_on)
   if not botFlagExists() then
@@ -3877,6 +3547,11 @@ local function doCriminalTick(st)
   end
   if criminalDone then return end
   if not gameReady() then return end
+  if not vipActive() then
+    saveStatus('criminal', false, T('status.criminal.vip'), 'error')
+    criminalCycle = false
+    return
+  end
 
   -- нет свободных линий: атаки <=3 мин ждём, ресурсные марши пропускаем
   local freeLinesNow, usedLines, limitLines = freeMarchLines()
@@ -4044,16 +3719,21 @@ local function doCriminalTick(st)
     return
   end
   -- формирование: если состав пуст, ждём до 10 c, затем шлём как игра
+  if form > 0 and FORMATION_EMPTY[form] then
+    form = 0
+    criminalFormation = 0
+  end
   if form > 0 then
     local _, ftotal = buildFormationArmy(form)
     if not ftotal or ftotal <= 0 then
       if not formationWaitAt then formationWaitAt = Time.time end
       if Time.time - formationWaitAt < 10 then
         saveStatus('criminal', true,
-          'ждём формирования ' .. tostring(form) .. '…', 'running')
+          T('status.criminal.formation_wait', tostring(form)), 'running')
         return
       end
       log('CRIMINAL: formation ' .. tostring(form) .. ' empty after 10s -> default army')
+      FORMATION_EMPTY[form] = true
       criminalFormation = 0
       formationWaitAt = nil
     else
@@ -4063,7 +3743,7 @@ local function doCriminalTick(st)
   else
     local army0 = buildDefaultArmy()
     if not army0 or #army0 == 0 then
-      saveStatus('criminal', false, 'нет свободных войск', 'error')
+      saveStatus('criminal', false, T('status.criminal.no_troops'), 'error')
       log('CRIMINAL: no free troops')
       criminalSentCount = 0
       criminalCycle = false
@@ -4091,10 +3771,528 @@ end
 local updateSeenAt = nil
 local lastInputDbg = nil
 
+BARRACK_NAMES = {   -- глобальная (LuaJIT: лимит 200 локальных)
+  [16] = "Лагерь головорезов",
+  [17] = "Лагерь байкеров",
+  [18] = "Центр авто",
+  [19] = "Лагерь стрелков",
+}
+-- Возвращает название казармы по id.
+function barrackName(bid)   -- глобальная
+  return BARRACK_NAMES[tonumber(bid) or 0] or ("Казарма " .. tostring(bid))
+end
+
+-- Возвращает тренировку state
+function getTrainState(bid)   -- глобальная
+  local bidn = tonumber(bid) or 0
+  local res = nil
+  pcall(function()
+    local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
+    local all = bm:getAllInfosByCategory()
+    for _, list in pairs(all or {}) do
+      for _, info in ipairs(list or {}) do
+        local id = 0
+        pcall(function() id = tonumber(info:getID()) end)
+        if id == bidn then
+          res = {}
+          pcall(function() res.num = tonumber(info:getTrainNum()) or 0 end)
+          pcall(function() res.endTime = tonumber(info:getEndTime()) or 0 end)
+          pcall(function() res.armyID = tonumber(info:getTrainID()) or 0 end)
+          pcall(function() res.startTime = tonumber(info:getStartTime()) or 0 end)
+          return
+        end
+      end
+    end
+  end)
+  return res
+end
+
+
+-- Открывает тренировку окно
+function openTrainWindow(bid)   -- глобальная
+  local b = tonumber(bid) or 19
+  local tries = {
+    { building_id = b }, { id = b }, { buildingID = b }, { bid = b },
+  }
+  for i, params in ipairs(tries) do
+    local ok = pcall(function()
+      xyd.WindowManager.get():openWindow("new_soldier_window", params)
+    end)
+    log('TRAINWIN: try' .. tostring(i) .. ' ok=' .. tostring(ok))
+    if ok then return true end
+  end
+  return false
+end
+
+-- Выводит в лог состояние окна тренировки.
+function dumpTrainWindow()   -- глобальная
+  local out = {}
+  pcall(function()
+    local w = xyd.WindowManager.get():getWindow("new_soldier_window")
+    if not w then out.error = "no window" return end
+    local methods = { "getMaxNum", "getMax", "getSliderMax", "getMaxCount",
+                      "getMaxSoldierNum", "getArmyNum", "getBuildingID",
+                      "getMaxTrainNum", "getMaxNumByLevel", "getMaxValue",
+                      "getMaxArmyNum", "getCurNum", "getSelectedNum" }
+    for _, m in ipairs(methods) do
+      local ok, v = pcall(function() return w[m](w) end)
+      if ok and v ~= nil then out[m] = tostring(v) end
+    end
+  end)
+  local kv = {}
+  for k, v in pairs(out) do
+    table.insert(kv, string.format('"%s":"%s"', tostring(k), tostring(v)))
+  end
+  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/train_window.json", "w")
+  if f then
+    f:write("{" .. table.concat(kv, ",") .. "}")
+    f:close()
+  end
+  log('dumpTrainWindow: ' .. tostring(#kv))
+end
+
+-- Выводит в лог лимит армии.
+function dumpArmyLimit()   -- глобальная
+  local out = {}
+  pcall(function()
+    local pm = playerModel()
+    local methods = { "getArmyNum", "getArmyLimit", "getMaxArmyCount",
+                      "getArmyMaxNum", "getMaxArmyNum", "getArmyCapacity",
+                      "getArmyCap", "getMaxArmy", "getMaxArmyLimit",
+                      "getArmyNumLimit", "getSoldierLimit", "getMaxSoldierNum",
+                      "getMaxSoldierCount", "getArmyCount", "getMaxArmyAmount" }
+    for _, m in ipairs(methods) do
+      local ok, v = pcall(function() return pm[m](pm) end)
+      if ok and v ~= nil then out["pm:" .. m] = tostring(v) end
+    end
+  end)
+  pcall(function()
+    local g = xyd.Global
+    if g then
+      for _, k in ipairs({ "armyLimit", "armyCap", "armyCapacity", "armyMax",
+                           "maxArmy", "soldierLimit", "maxSoldier", "armyNum",
+                           "armyCount", "army_limit", "army_cap", "army_num" }) do
+        local ok, v = pcall(function() return g[k] end)
+        if ok and v ~= nil then out["Global." .. k] = tostring(v) end
+      end
+    end
+  end)
+  pcall(function()
+    local mm = xyd.ModelManager.get()
+    for _, mt in ipairs({ "SELF_PLAYER", "ARMY", "BUILDING", "KINGDOM" }) do
+      local md = nil
+      pcall(function() md = mm:loadModel(xyd.ModelType[mt]) end)
+      if md then
+        for _, m in ipairs({ "getArmyLimit", "getArmyMax", "getMaxArmyNum",
+                             "getArmyCapacity", "getMaxArmyCount", "getArmyNum" }) do
+          local ok, v = pcall(function() return md[m](md) end)
+          if ok and v ~= nil then out[mt .. ":" .. m] = tostring(v) end
+        end
+      end
+    end
+  end)
+  local kv = {}
+  for k, v in pairs(out) do
+    table.insert(kv, string.format('"%s":"%s"', tostring(k), tostring(v)))
+  end
+  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/army_limit.json", "w")
+  if f then
+    f:write("{" .. table.concat(kv, ",") .. "}")
+    f:close()
+  end
+  log('dumpArmyLimit: ' .. tostring(#kv))
+end
+
+-- Выводит в лог модель армии.
+function dumpArmyModel()   -- глобальная
+  local out = {}
+  pcall(function()
+    local am = xyd.ModelManager.get():loadModel(xyd.ModelType.ARMY)
+    local methods = { "getMaxArmyNum", "getArmyMaxNum", "getMaxNum", "getLimit",
+                      "getArmyLimit", "getCapacity", "getTotalNum", "getArmyNum",
+                      "getMaxNumByArmyID", "getMaxNumByArmyId", "getMaxArmyCount",
+                      "getMaxTrainNum", "getArmyCapacity", "getMaxCapacity" }
+    for _, m in ipairs(methods) do
+      local ok, v = pcall(function() return am[m](am) end)
+      if ok and v ~= nil then out["army:" .. m] = tostring(v) end
+    end
+    for _, m in ipairs({ "getMaxNum", "getMaxArmyNum", "getArmyMaxNum",
+                         "getMaxTrainNum", "getMaxNumByArmyID" }) do
+      local ok, v = pcall(function() return am[m](am, 12040005) end)
+      if ok and v ~= nil then out["armyID:" .. m] = tostring(v) end
+    end
+  end)
+  pcall(function()
+    local pm = playerModel()
+    local methods = { "getArmyLimit", "getMaxArmy", "getArmyCapacity",
+                      "getMaxArmyNum", "getTili", "getTiliMax", "getTiliLimit" }
+    for _, m in ipairs(methods) do
+      local ok, v = pcall(function() return pm[m](pm) end)
+      if ok and v ~= nil then out["player:" .. m] = tostring(v) end
+    end
+  end)
+  local kv = {}
+  for k, v in pairs(out) do
+    table.insert(kv, string.format('"%s":"%s"', tostring(k), tostring(v)))
+  end
+  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/army_model.json", "w")
+  if f then
+    f:write("{" .. table.concat(kv, ",") .. "}")
+    f:close()
+  end
+  log('dumpArmyModel: ' .. tostring(#kv))
+end
+
+
+-- Выводит в лог состояние тренировки.
+function dumpTrainState()   -- глобальная
+  local out = {}
+  pcall(function()
+    local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
+    local all = bm:getAllInfosByCategory()
+    local methods = { "getTrainInfo", "getTrainQueue", "getTrainList", "getQueue",
+                      "getEndTime", "getTrainEndTime", "getArmyID", "getArmyNum",
+                      "getNum", "getMaxNum", "getTrainNum", "getStartTime",
+                      "getResourceEnough", "getState", "getLevel",
+                      "getTrainArmyID", "getArmyId", "getArmyid", "getTrainID",
+                      "getTrainId", "getCurArmyID", "getCurArmyNum", "getCurNum",
+                      "getTrainType", "getArmyType", "getSoldierID", "getSoldierId",
+                      "getTableID", "getData" }
+    for _, list in pairs(all or {}) do
+      for _, info in ipairs(list or {}) do
+        local id = 0
+        pcall(function() id = tonumber(info:getID()) end)
+        if id == 16 or id == 17 or id == 18 or id == 19 then
+          local rec = { id = id }
+          for _, m in ipairs(methods) do
+            local ok, v = pcall(function() return info[m](info) end)
+            if ok and v ~= nil then
+              rec[m] = tostring(v)
+            end
+          end
+          table.insert(out, rec)
+        end
+      end
+    end
+  end)
+  local parts = {}
+  for _, rec in ipairs(out) do
+    local kv = {}
+    for k, v in pairs(rec) do
+      table.insert(kv, string.format('"%s":"%s"', tostring(k), tostring(v):gsub('"', "'")))
+    end
+    table.insert(parts, "{" .. table.concat(kv, ",") .. "}")
+  end
+  local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/train_state.json", "w")
+  if f then
+    f:write('{"buildings":[' .. table.concat(parts, ",") .. ']}')
+    f:close()
+  end
+  log('dumpTrainState: ' .. tostring(#parts))
+end
+
+
+
+-- Выполняет сбор тренировку
+function doCollectTrain(bid)   -- глобальная
+  local b = tonumber(bid) or 16
+  local names = { "finish_train_army_req", "collect_train_army_req", "collect_train_req",
+                  "collect_soldier_req", "collect_train_army", "collect_soldier",
+                  "collect_army_req", "collect_soldier_army_req" }
+  for _, nm in ipairs(names) do
+    local fn = nil
+    pcall(function() fn = messages_pb[nm] end)
+    if fn then
+      local ok = pcall(function()
+        local msg = fn()
+        msg.building_id = b
+        xyd.Backend.get():request(xyd.mid.COLLECT_TRAIN_ARMY, msg)
+      end)
+      log('TRAIN COLLECT: b=' .. tostring(b) .. ' via=' .. nm .. ' ok=' .. tostring(ok))
+      if ok then return true end
+    end
+  end
+  return false
+end
+
+TRAIN_LAST = TRAIN_LAST or { at = 0, errCode = 0, errAt = 0 }
+
+TRAIN_PHASE = TRAIN_PHASE or "collect"
+TRAIN_NEXT_AT = TRAIN_NEXT_AT or 0
+
+-- Возвращает подпись юнита (название + уровень).
+function armyLabel(armyID)   -- глобальная: название войск словами
+  local nm, lv = nil, nil
+  pcall(function() nm = xyd.tables.army:getName(armyID) end)
+  pcall(function() lv = xyd.tables.army:getLevel(armyID) end)
+  if nm and tostring(nm) ~= "" then
+    local tr = _G.__ or _G._
+    if type(tr) == "function" then pcall(function() nm = tr(nm) end) end
+    local t = tostring(nm)
+    if lv then t = t .. " T" .. tostring(lv) end
+    return t
+  end
+  return "T" .. tostring(lv or "?")
+end
+
+-- Тик: тренировку
+function doTrainTick(st)   -- глобальная
+  if not botFlagExists() then return end
+  if not st or st.train ~= true then return end
+  if not gameReady() then return end
+  local now = Time.time
+
+  if TRAIN_PHASE == "train" then
+    if (TRAIN_NEXT_AT or 0) > 0 and now < TRAIN_NEXT_AT then return end
+  else
+    if now - (TRAIN_LAST.at or 0) < 20 then return end
+  end
+  TRAIN_LAST.at = now
+
+  local nowSrv = now
+  pcall(function() nowSrv = tonumber(xyd.getServerTime()) or now end)
+  local cfg = st.train_cfg or {}
+  local msgs = {}
+
+  -- фаза 1: собрать натренированное
+  if TRAIN_PHASE == "collect" then
+    local collected = 0
+    TRAIN_COLLECTED = {}
+    for _, bid in ipairs({ 16, 17, 18, 19 }) do
+      local bc = cfg[bid] or {}
+      if bc.enabled then
+        local ts = getTrainState(bid)
+        if ts and (ts.num or 0) > 0 and ((ts.endTime or 0) - nowSrv) <= 0 then
+          local okC = doCollectTrain(bid)
+          TRAIN_COLLECTED[bid] = true
+          local nm = armyLabel(ts.armyID or 0)
+          collected = collected + 1
+          table.insert(msgs, barrackName(bid) .. ': ' .. T('status.train.collected', ts.num, nm)
+            .. (okC and '' or ' (ошибка)'))
+        end
+      end
+    end
+    if collected > 0 then
+      TRAIN_PHASE = "train"
+      TRAIN_NEXT_AT = now + 3
+      saveStatus('train', true, table.concat(msgs, '\n'), 'running')
+      log('TRAIN: collected=' .. tostring(collected) .. ', train in 3s')
+      return
+    end
+    TRAIN_PHASE = "train"
+  end
+
+  -- фаза 2: тренировка по настройкам
+  local stRank = 0   -- 0 idle, 1 ждём, 2 пропуск, 3 отправлено, 4 ошибка
+  for _, bid in ipairs({ 16, 17, 18, 19 }) do
+    local bc = cfg[bid] or {}
+    if bc.enabled then
+      local collectedNow = TRAIN_COLLECTED and TRAIN_COLLECTED[bid]
+      local ts = getTrainState(bid)
+      if (not collectedNow) and ts and (ts.num or 0) > 0 then
+        local left = (ts.endTime or 0) - nowSrv
+        if left > 120 then
+          stRank = math.max(stRank, 2)
+          table.insert(msgs, barrackName(bid) .. ': ' .. T('status.train.skipped', ts.num, fmtTime(left)))
+        else
+          stRank = math.max(stRank, 1)
+          table.insert(msgs, barrackName(bid) .. ': ' .. T('status.train.waiting', ts.num, fmtTime(left)))
+        end
+      else
+        local cat = 201
+        if bid == 17 then cat = 202 elseif bid == 18 then cat = 204 elseif bid == 19 then cat = 203 end
+        local lv = tonumber(bc.level) or 1
+        local armyID = 12000000 + (cat - 200) * 10000 + lv
+        local num = tonumber(bc.num) or 100
+        local ok = pcall(function()
+          local msg = messages_pb.train_army_req()
+          msg.building_id = bid
+          msg.army_id = armyID
+          msg.army_num = num
+          xyd.Backend.get():request(xyd.mid.TRAIN_ARMY, msg)
+        end)
+        if ok then
+          stRank = math.max(stRank, 3)
+          table.insert(msgs, barrackName(bid) .. ': ' .. T('status.train.sent', armyLabel(armyID), num))
+          log('TRAIN: b=' .. tostring(bid) .. ' army=' .. tostring(armyID)
+              .. ' (' .. armyLabel(armyID) .. ') num=' .. tostring(num))
+        else
+          stRank = math.max(stRank, 4)
+          table.insert(msgs, barrackName(bid) .. ': ' .. T('status.train.error'))
+        end
+      end
+    end
+  end
+
+  TRAIN_PHASE = "collect"
+  TRAIN_NEXT_AT = 0
+  local text = table.concat(msgs, '\n')
+  if #text == 0 then text = T('status.train.nothing') end
+  if stRank >= 4 then
+    saveStatus('train', false, text, 'error')
+  elseif stRank >= 3 then
+    saveStatus('train', true, text, 'success')
+  elseif stRank >= 2 then
+    saveStatus('train', false, text, 'error')     -- пропуск = красный
+  elseif stRank >= 1 then
+    saveStatus('train', true, text, 'running')    -- ждём = синий
+  else
+    saveStatus('train', true, text, 'success')
+  end
+  log('TRAIN: done (phase=train, rank=' .. tostring(stRank) .. ')')
+end
+
+-- Тик мода: выполняет функции бота.
+-- ===== ЛОКАЛИЗАЦИЯ СТАТУСОВ =====
+LANG = LANG or 'ru'
+
+STR = {
+  ru = {
+    ['status.criminal.marching']  = 'марш отправлен',
+    ['status.criminal.none']      = 'нет целей',
+    ['status.criminal.no_energy'] = 'нет энергии %s/%s',
+    ['status.criminal.no_troops'] = 'нет свободных войск',
+    ['status.criminal.no_troops_f1'] = 'нет свободных войск (формирование 1)',
+    ['status.criminal.timeout']   = 'поиск не ответил (таймаут)',
+    ['status.criminal.vip']       = 'VIP не активен — поиск невозможен',
+    ['status.mining.timeout']     = 'поиск не ответил (таймаут)',
+    ['status.mining.no_lines']    = 'нет свободных линий марша',
+    ['status.mining.no_point']    = 'нет точки: %s %s уровня',
+    ['status.mining.vip']         = 'VIP не активен — поиск невозможен',
+    ['status.mining.searching']   = 'поиск: %s ур.%s…',
+    ['status.collect.done']       = 'собрано: %s зданий (%s)',
+    ['status.collect.nothing']    = 'нечего собирать',
+    ['status.train.collected']    = 'собрано %d %s',
+    ['status.train.busy']         = 'занято %d · окончание через %s',
+    ['status.train.waiting']      = 'занято %d · окончание через %s · ждём',
+    ['status.train.skipped']      = 'занято %d · окончание через %s (> 2 мин) · пропуск',
+    ['status.train.sent']         = 'трен. %s x%d',
+    ['status.train.error']        = 'ошибка отправки',
+    ['status.train.nothing']      = 'нечего делать',
+    ['status.vip.signed_before']  = 'VIP очки собраны ранее (серия %s дн.)',
+    ['status.vip.active_renew_unconfirmed'] = 'VIP активен %s (продление не подтверждено)',
+    ['status.criminal.formation_wait'] = 'ждём формирования %s…',
+    ['status.vip.signed_days']    = 'VIP очки собраны (серия %s дн.)',
+    ['status.vip.active_time']    = 'VIP активен на %s',
+    ['status.vip.renewed']        = 'VIP продлён: активен %s',
+    ['status.buffs.sent_list']    = 'отправлено %s усилений, ждём подтверждения',
+    ['status.clan.not_in']        = 'не в клане',
+    ['status.clan.no_data']       = 'нет данных альянса',
+    ['status.clan.no_recommended']= 'нет рекомендованных инвестиций',
+    ['status.clan.loading']       = 'получаю данные клана…',
+    ['status.clan.invest_sent']   = 'инвестиции: отправлено %s, ждём',
+    ['status.clan.invest_done']   = 'выполнено: инвестиций %s',
+    ['status.clan.no_res']        = 'нет ресурсов для инвестирования',
+    ['status.clan.investing']     = 'инвестирую (тип %s), всего %s',
+    ['status.clan.invest_err']    = 'ошибка отправки инвестиции',
+    ['status.clan.joint_none']    = 'нет совместных заданий',
+    ['status.clan.joint_loading'] = 'получаю совместные задания…',
+    ['status.clan.joint_done']    = 'совместные задания: выполнено действий %s',
+    ['status.clan.no_treasure']   = 'нет данных сокровищ альянса',
+    ['status.clan.help_none']     = 'помощь клану: нечего помогать',
+    ['status.clan.help_loading']  = 'помощь клану: получаю список…',
+    ['status.clan.help_done']     = 'помощь клану: выполнено (%s)',
+    ['status.clan.help_doing']    = 'помощь клану: помогаю (%s)',
+    ['status.clan.gifts_none']    = 'подарки клана: нечего забирать',
+    ['status.clan.gifts_loading'] = 'подарки клана: проверяю склад…',
+    ['status.clan.gifts_done']    = 'подарки клана: забрано %s',
+    ['status.buffs.partial']      = 'частично: усилено %s\nне хватило:\n%s',
+    ['status.buffs.no_items']     = 'не хватает предметов:\n%s',
+    ['status.buffs.all']          = 'все выбранные здания уже усилены',
+    ['status.buffs.done']         = 'выполнено: усилено зданий %s',
+    ['status.buffs.waiting']      = 'отправлено %s, ждём подтверждения',
+    ['status.vip.signing']        = 'собираю VIP очки…',
+    ['status.vip.renew_wait']     = 'продление VIP: ждём подтверждения',
+    ['status.vip.renewing']       = 'продлеваю VIP на %s…',
+
+  },
+  en = {
+    ['status.criminal.marching']  = 'march sent',
+    ['status.criminal.none']      = 'no targets',
+    ['status.criminal.no_energy'] = 'no energy %s/%s',
+    ['status.criminal.no_troops'] = 'no free troops',
+    ['status.criminal.no_troops_f1'] = 'no free troops (formation 1)',
+    ['status.criminal.timeout']   = 'search got no response (timeout)',
+    ['status.criminal.vip']       = 'VIP is not active — search unavailable',
+    ['status.mining.timeout']     = 'search got no response (timeout)',
+    ['status.mining.no_lines']    = 'no free march lines',
+    ['status.mining.no_point']    = 'no point: %s lvl %s',
+    ['status.mining.vip']         = 'VIP is not active — search unavailable',
+    ['status.mining.searching']   = 'searching: %s lvl %s…',
+    ['status.collect.done']       = 'collected: %s buildings (%s)',
+    ['status.collect.nothing']    = 'nothing to collect',
+    ['status.train.collected']    = 'collected %d %s',
+    ['status.train.busy']         = 'busy %d · finishes in %s',
+    ['status.train.waiting']      = 'busy %d · finishes in %s · waiting',
+    ['status.train.skipped']      = 'busy %d · finishes in %s (> 2 min) · skipped',
+    ['status.train.sent']         = 'training %s x%d',
+    ['status.train.error']        = 'send failed',
+    ['status.train.nothing']      = 'nothing to do',
+    ['status.vip.signed_before']  = 'VIP points collected earlier (streak %s days)',
+    ['status.vip.active_renew_unconfirmed'] = 'VIP active %s (renewal not confirmed)',
+    ['status.criminal.formation_wait'] = 'waiting for formation %s…',
+    ['status.vip.signed_days']    = 'VIP points collected (streak %s days)',
+    ['status.vip.active_time']    = 'VIP active %s',
+    ['status.vip.renewed']        = 'VIP renewed: active %s',
+    ['status.buffs.sent_list']    = 'sent %s boosts, waiting for confirmation',
+    ['status.clan.not_in']        = 'not in a clan',
+    ['status.clan.no_data']       = 'no alliance data',
+    ['status.clan.no_recommended']= 'no recommended investments',
+    ['status.clan.loading']       = 'loading clan data…',
+    ['status.clan.invest_sent']   = 'investments: sent %s, waiting',
+    ['status.clan.invest_done']   = 'done: investments %s',
+    ['status.clan.no_res']        = 'no resources to invest',
+    ['status.clan.investing']     = 'investing (type %s), total %s',
+    ['status.clan.invest_err']    = 'investment send failed',
+    ['status.clan.joint_none']    = 'no joint tasks',
+    ['status.clan.joint_loading'] = 'loading joint tasks…',
+    ['status.clan.joint_done']    = 'joint tasks: actions done %s',
+    ['status.clan.no_treasure']   = 'no alliance treasure data',
+    ['status.clan.help_none']     = 'clan help: nothing to help with',
+    ['status.clan.help_loading']  = 'clan help: loading list…',
+    ['status.clan.help_done']     = 'clan help: done (%s)',
+    ['status.clan.help_doing']    = 'clan help: helping (%s)',
+    ['status.clan.gifts_none']    = 'clan gifts: nothing to collect',
+    ['status.clan.gifts_loading'] = 'clan gifts: checking storage…',
+    ['status.clan.gifts_done']    = 'clan gifts: collected %s',
+    ['status.buffs.partial']      = 'partial: boosted %s\nmissing:\n%s',
+    ['status.buffs.no_items']     = 'missing items:\n%s',
+    ['status.buffs.all']          = 'all selected buildings are already boosted',
+    ['status.buffs.done']         = 'done: boosted buildings %s',
+    ['status.buffs.waiting']      = 'sent %s, waiting for confirmation',
+    ['status.vip.signing']        = 'collecting VIP points…',
+    ['status.vip.renew_wait']     = 'VIP renewal: waiting for confirmation',
+    ['status.vip.renewing']       = 'renewing VIP for %s…',
+
+  },
+}
+
+-- Возвращает текст статуса на текущем языке (LANG): T('key', ...)
+function T(key, ...)
+  local tbl = STR[LANG] or STR.ru
+  local v = tbl[key] or (STR.ru[key] or key)
+  if select('#', ...) > 0 then
+    local ok, res = pcall(string.format, v, ...)
+    if ok then return res end
+  end
+  return v
+end
+
 local function update()
   if not updateSeenAt or Time.time - updateSeenAt > 10 then
     updateSeenAt = Time.time
     log('tick alive ' .. tostring(math.floor(Time.time)))
+  end
+  -- таймаут ожидания ответа на поиск цели
+  if findPending and findPending.at and (Time.time - findPending.at) > 20 then
+    local kind = findPending.kind or 'criminal'
+    findPending = nil
+    log('FIND timeout (' .. tostring(kind) .. ')')
+    if kind == 'gather' then
+      saveStatus('mining', false, T('status.mining.timeout'), 'error')
+    else
+      saveStatus('criminal', false, T('status.criminal.timeout'), 'error')
+    end
   end
   -- РАЗОВАЯ КОМАНДА: дамп видов монстров
   do
@@ -4109,19 +4307,163 @@ local function update()
   end
 
   -- РАЗОВАЯ КОМАНДА: атака ближайшей уличной банды составом из формирования 1
-  -- команда: дамп всех таблиц
-  -- команда: дамп строки 1006 по всем таблицам
+  -- ERRQ3
   do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_row1006"
-    local cf = io.open(cmdPath, "rb")
+    local cf = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/errq3", "rb")
     if cf then
       cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_row1006")
-      local okD, errD = pcall(dumpRow1006)
-      if not okD then log("dumpRow1006 error: " .. tostring(errD)) end
+      pcall(function() os.remove("/sdcard/Android/data/com.yottagames.hdfy/files/errq3") end)
+      pcall(function()
+        local M = require("data.tables.language")
+        local rows = M and M.rows or {}
+        local tr = _G.__ or _G._
+        local shown = 0
+        for k, v in pairs(rows) do
+          local p2 = {}
+          if type(v) == "table" then
+            for kk, vv in pairs(v) do table.insert(p2, tostring(kk) .. "=" .. tostring(vv)) end
+          else
+            table.insert(p2, tostring(v))
+          end
+          log("ERRLANG [" .. tostring(k) .. "] " .. table.concat(p2, " , "))
+        end
+        for _, row in ipairs(rows) do
+          if type(row) == "table" and tonumber(row[2] or 0) ~= 0 then
+            local code = tonumber(row[1])
+            local key = tonumber(row[2])
+            local t1, t2 = nil, nil
+            if type(tr) == "function" then
+              pcall(function() t1 = tr("tips_" .. tostring(key)) end)
+              pcall(function() t2 = tr("tips_" .. tostring(10000 + key)) end)
+            end
+            log("ERRQ3 code=" .. tostring(code) .. " key=" .. tostring(key)
+                .. " k1=" .. tostring(t1) .. " k2=" .. tostring(t2))
+            shown = shown + 1
+            if shown >= 10 then break end
+          end
+        end
+        log("ERRQ3 found=" .. shown)
+        if type(tr) == "function" then
+          for i = 1, 15 do
+            local v = nil
+            pcall(function() v = tr("tips_" .. tostring(10000 + i)) end)
+            log("ERRQ3 t" .. tostring(10000 + i) .. " = " .. tostring(v))
+          end
+        end
+      end)
     end
   end
+
+
+  -- ERRQ2
+  do
+    local cf = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/errq2", "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove("/sdcard/Android/data/com.yottagames.hdfy/files/errq2") end)
+      pcall(function()
+        local M = require("data.tables.error_code")
+        local rows = M and M.rows or {}
+        local nz, total = 0, 0
+        local tr = _G.__ or _G._
+        for _, row in ipairs(rows) do
+          total = total + 1
+          if type(row) == "table" and tonumber(row[2] or 0) ~= 0 then
+            nz = nz + 1
+            if nz <= 10 then
+              local code = row[1]
+              local key = row[2]
+              local txt = nil
+              if type(tr) == "function" then
+                pcall(function() txt = tr("tips_" .. tostring(key)) end)
+              end
+              local td = nil
+              pcall(function()
+                local ET = require("app.common.tables.ErrorCodeTable").new()
+                td = ET:tipDesc(tonumber(code))
+              end)
+              local t1, t2, t3 = nil, nil, nil
+              if type(tr) == "function" then
+                pcall(function() t1 = tr("error_" .. tostring(code)) end)
+                pcall(function() t2 = tr("tips_" .. tostring(10000 + tonumber(key or 0))) end)
+                pcall(function() t3 = tr("tips_" .. tostring(code)) end)
+              end
+              log("ERRQ2 code=" .. tostring(code) .. " key=" .. tostring(key)
+                  .. " e=" .. tostring(t1) .. " t2=" .. tostring(t2)
+                  .. " t3=" .. tostring(t3) .. " tipDesc=" .. tostring(td))
+            end
+          end
+        end
+        log("ERRQ2 total=" .. total .. " nonzero=" .. nz)
+      end)
+    end
+  end
+
+  -- ERRQ
+  do
+    local cf = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/errq", "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove("/sdcard/Android/data/com.yottagames.hdfy/files/errq") end)
+      pcall(function()
+        for _, nm in ipairs({ "data.tables.tips", "data.tables.error_code" }) do
+          local M = require(nm)
+          local rows = type(M) == "table" and (M.rows or M) or nil
+          log("ERRQ " .. nm .. " rows=" .. type(rows))
+          if type(rows) == "table" then
+            local c = 0
+            for k, v in pairs(rows) do
+              c = c + 1
+              if c <= 8 then
+                local p2 = {}
+                if type(v) == "table" then
+                  for kk, vv in pairs(v) do table.insert(p2, tostring(kk) .. "=" .. tostring(vv)) end
+                else
+                  table.insert(p2, tostring(v))
+                end
+                log("ERRQ " .. nm .. " [" .. tostring(k) .. "] " .. table.concat(p2, " , "))
+              end
+            end
+          end
+        end
+        local tr = _G.__ or _G._
+        if type(tr) == "function" then
+          local keys = {}
+          for _, pref in ipairs({ "error_", "errorcode_", "err_", "error_msg_",
+                                  "error_tips_", "tips_", "tip_", "code_", "e_", "msg_" }) do
+            table.insert(keys, pref .. "3003")
+            table.insert(keys, pref .. "3001")
+          end
+          table.insert(keys, "tips_10002")
+          for _, k in ipairs(keys) do
+            local ok, v = pcall(function() return tr(k) end)
+            log("ERRQ TR " .. k .. " ok=" .. tostring(ok) .. " = " .. tostring(v))
+          end
+        end
+      end)
+    end
+  end
+
+  -- TS
+  do
+    local cf = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/ts", "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove("/sdcard/Android/data/com.yottagames.hdfy/files/ts") end)
+      pcall(function()
+        for _, bid in ipairs({ 16, 17, 18, 19 }) do
+          local st = getTrainState(bid)
+          if st then
+            log("TS " .. barrackName(bid) .. ": num=" .. tostring(st.num)
+                .. " end=" .. tostring(st.endTime) .. " army=" .. tostring(st.armyID))
+          else
+            log("TS " .. barrackName(bid) .. ": nil")
+          end
+        end
+      end)
+    end
+  end
+
 
   -- команда: переоткрыть trace.log (очистка)
   do
@@ -4136,65 +4478,36 @@ local function update()
     end
   end
 
-  -- команда: дамп сокровищ
+
+
+
+
   do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_treasure"
+    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_train_window"
     local cf = io.open(cmdPath, "rb")
     if cf then
       cf:close()
       pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_treasure")
-      pcall(dumpTreasure)
+      log("CMD dump_train_window")
+      pcall(dumpTrainWindow)
     end
   end
 
-  -- команда: дамп клана
-  do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_clan"
-    local cf = io.open(cmdPath, "rb")
-    if cf then
-      cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_clan")
-      pcall(dumpClan)
-    end
-  end
 
-  -- команда: дамп усилений
-  do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_double"
-    local cf = io.open(cmdPath, "rb")
-    if cf then
-      cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_double")
-      pcall(dumpDoubles)
-    end
-  end
 
-  -- команда: дамп предметов энергии
-  do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_energy_items"
-    local cf = io.open(cmdPath, "rb")
-    if cf then
-      cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_energy_items")
-      pcall(dumpEnergyItems)
-    end
-  end
 
-  -- команда: дамп инвентаря
-  do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_inventory"
-    local cf = io.open(cmdPath, "rb")
-    if cf then
-      cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_inventory")
-      pcall(dumpInventory)
-    end
-  end
+
+
+
+
+
+
+
+
+
+
+
+
 
   do
     local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_tables"
@@ -4220,7 +4533,7 @@ local function update()
       tp = tonumber(tp) or xyd.WorldResourceType.FOOD
       lv = tonumber(lv) or 6
       log('CMD farm6 type=' .. tostring(tp) .. ' lv=' .. tostring(lv))
-      pcall(function() doGather(tp, lv) end)
+      pcall(function() doGatherRes(tp, lv) end)
       log('CMD farm6')
     end
   end
@@ -4444,6 +4757,7 @@ local function update()
         BOT_STATUS_CLEARED = false
       end
       local st = readSettings()
+      if st and st.lang then LANG = tostring(st.lang) end
       local resOn = (st and st.resources == true) and true or false
       local newAuto = (botOn and resOn) and true or false
       -- ????? ???????? ????????? -> ????? ??????
@@ -4451,6 +4765,7 @@ local function update()
         criminalLevelPrev = st and st.criminal_level
         criminalModePrev = st and st.criminal_mode
         criminalDone = false
+        FORMATION_EMPTY = {}
         log('CRIMINAL: settings changed, reset')
       end
       if botOn then
@@ -4480,6 +4795,8 @@ local function update()
         if not findPending and not criminalPending then
           doCriminalTick(st)
         end
+        -- тренировка войск
+        pcall(doTrainTick, st)
         -- усиления производства
         pcall(doBuffsTick, st)
         -- VIP
@@ -4500,6 +4817,7 @@ local function update()
           miningPrevLevel = st and st.mining_level
           miningSentCount = 0
           miningBlocked = false
+          GATHER_LEVEL = nil
           log('MINING: settings changed, reset')
         end
         if st and st.mining == true and not findPending and not miningBlocked
@@ -4518,9 +4836,10 @@ local function update()
           else
             local tp = tonumber(st.mining_type) or 3
             local lv = tonumber(st.mining_level) or 6
+            if GATHER_LEVEL then lv = GATHER_LEVEL end
             log('GATHER: cycle type=' .. tostring(tp) .. ' lv=' .. tostring(lv)
                 .. ' freeLines=' .. tostring(freeLines) .. ' remain=' .. tostring(math.floor(remain)))
-            pcall(function() doGather(tp, lv) end)
+            pcall(function() doGatherRes(tp, lv) end)
           end
         end
       else
@@ -4531,6 +4850,7 @@ local function update()
         autoOn = newAuto
         if autoOn then
           lastCollect = 0
+          COLLECT_DONE = false
           log('BOT: on (resources enabled)')
           status('bot: on')
         else
@@ -4544,9 +4864,9 @@ local function update()
       lastAutoDbg = Time.time
       log('AUTO: on=' .. tostring(autoOn) .. ' dt=' .. tostring(math.floor(Time.time - lastCollect)) .. ' interval=' .. tostring(AUTO_INTERVAL))
     end
-    if autoOn and Time.time - lastCollect >= AUTO_INTERVAL then
-      lastCollect = Time.time
-      doCollect('auto')
+    if autoOn and not COLLECT_DONE and gameReady() then
+      COLLECT_DONE = true
+      doCollect('once')
     end
     local mx, my, started = nil, nil, false
     local tc = 0
@@ -4590,6 +4910,7 @@ end
 
 local startT = Time.time
 local built = false
+-- Тик мода (обновление).
 local function tick()
   if built then return end
   local ngui = nil
