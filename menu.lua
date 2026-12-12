@@ -749,7 +749,9 @@ local function dumpMsg(msg)
   local parts = {}
   local keys = { 'x', 'y', 'to_x', 'to_y', 'point_type', 'extra_id', 'ignore_num',
                  'building_id', 'monster_id', 'monsterID', 'march_type', 'army_num', 'table_id',
-                 'has_result', 'point_id', 'to_map_id', 'map_id', 'map_type', 'level' }
+                 'has_result', 'point_id', 'to_map_id', 'map_id', 'map_type', 'level',
+                 'district_id', 'seed_id', 'pos', 'index', 'garden_id', 'member_id',
+                 'count', 'id', 'uid', 'shop_id', 'num', 'buy_num', 'item_id', 'amount' }
   for _, k in ipairs(keys) do
     local ok, v = pcall(function() return msg[k] end)
     if ok and v ~= nil then table.insert(parts, k .. '=' .. tostring(v)) end
@@ -2766,7 +2768,8 @@ local function wrapDispatcher()
             if n:find('SEARCH') or n:find('SURFACE') or n:find('POINT')
                or n:find('MONSTER') or n:find('MARCH') or n:find('GANG') or n:find('RESOURCE') or n:find('GATHER') or n:find('OCCUPY')
                or n:find('COLLECT') or n:find('DONATE') or n:find('VIP') or n:find('SIGN')
-               or n:find('USE_RESOURCE') or n:find('DOUBLE') then
+               or n:find('USE_RESOURCE') or n:find('DOUBLE')
+               or n:find('PLANT') or n:find('SEED') or n:find('HARVEST') then
               netLog('EV', n, event and event.params)
             end
           end
@@ -4294,6 +4297,22 @@ local function update()
       saveStatus('criminal', false, T('status.criminal.timeout'), 'error')
     end
   end
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
   -- РАЗОВАЯ КОМАНДА: дамп видов монстров
   do
     local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_monsters"
