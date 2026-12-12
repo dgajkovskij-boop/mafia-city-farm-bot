@@ -191,7 +191,8 @@ local function readSettings()
   end
   local lang2 = text:match('"lang"%s*:%s*"(%a+)"') or 'ru'
   return { resources = pick("resources"), attack = pick("attack"),
-           plantation = pick("plantation"), plantation_sell = pick("plantation_sell"), plantation_buy = pb,
+           plantation = pick("plantation"), plantation_sell = pick("plantation_sell"),
+           plantation_steal = pick("plantation_steal"), plantation_buy = pb,
            criminal = pick("criminal"), criminal_mode = mode, criminal_level = lvl,
            criminal_merc_type = mercType, criminal_formation = formation,
            criminal_attack_limit = attackLimit,
@@ -2729,6 +2730,14 @@ local function wrapDispatcher()
             if not QUIET_START then
               log('EV ' .. n .. ' ' .. dumpMsg(event and event.params))
             end
+            if n:find('ALLIANCE_GARDEN') then
+              pcall(function()
+              end)
+            end
+            if n:find('MEMBER_GARDEN') then
+              pcall(function()
+              end)
+            end
             if n:find('ERROR') or n == '61440' then
               pcall(function()
                 local p = event and event.params
@@ -4220,6 +4229,15 @@ STR = {
     ['status.plantation.plant_list']   = 'посажено: %s',
     ['status.plantation.sell_list']    = 'продано: %s',
     ['status.plantation.sell_wait']    = 'продаю цветы…',
+    ['status.plantation.steal_list']    = 'кража: запрашиваю список игроков…',
+    ['status.plantation.steal_look']    = 'кража: смотрю сад…',
+    ['status.plantation.steal_progress']= 'украдено: %s · сегодня %d/10',
+    ['status.plantation.steal_done']    = 'украдено: %s · сегодня %d/10',
+    ['status.plantation.steal_nothing'] = 'кража: нечего воровать',
+    ['status.plantation.steal_limit']   = 'кража: сегодня украдено %d/10 — лимит',
+    ['status.plantation.steal_limit_line'] = 'кража: сегодня украдено %d/10 — лимит исчерпан',
+    ['status.plantation.steal_err']     = 'кража: ошибка',
+
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
     ['status.plantation.plant']    = 'посажено: %d',
     ['status.plantation.no_seeds'] = 'нет семян',
@@ -4300,6 +4318,15 @@ STR = {
     ['status.plantation.plant_list']   = 'planted: %s',
     ['status.plantation.sell_list']    = 'sold: %s',
     ['status.plantation.sell_wait']    = 'selling flowers…',
+    ['status.plantation.steal_list']    = 'steal: requesting player list…',
+    ['status.plantation.steal_look']    = 'steal: checking garden…',
+    ['status.plantation.steal_progress']= 'stolen: %s · today %d/10',
+    ['status.plantation.steal_done']    = 'stolen: %s · today %d/10',
+    ['status.plantation.steal_nothing'] = 'steal: nothing to steal',
+    ['status.plantation.steal_limit']   = 'steal: %d/10 today — limit',
+    ['status.plantation.steal_limit_line'] = 'steal: %d/10 today — limit reached',
+    ['status.plantation.steal_err']     = 'steal: error',
+
     ['status.plantation.buy_list']     = 'bought: %s · points left %d',
     ['status.plantation.plant']    = 'planted: %d',
     ['status.plantation.no_seeds'] = 'no seeds',
@@ -4382,12 +4409,17 @@ GARDEN_SELL_LAST = GARDEN_SELL_LAST or 0
 GARDEN_SELL_DENIED = GARDEN_SELL_DENIED or {}
 GARDEN_SELL_DONE = GARDEN_SELL_DONE or false
 GARDEN_STATS = GARDEN_STATS or { harv = {}, plant = {}, sell = {}, buy = {}, err = false }
+GARDEN_STOLEN = GARDEN_STOLEN or 0            -- украдено сегодня (из base_info.stolen_num)
+GARDEN_STEAL_MEMBER = GARDEN_STEAL_MEMBER or nil
+GARDEN_STEAL_AT = GARDEN_STEAL_AT or 0
+GARDEN_STEAL_DONE = GARDEN_STEAL_DONE or {}   -- обработанные игроки в проходе
+GARDEN_STEAL_STATS = GARDEN_STEAL_STATS or {} -- имена украденных за проход
+GARDEN_STEAL_TRIES = GARDEN_STEAL_TRIES or 0
 
 function onGardenInfo(event)
   pcall(function()
     local pp = event and event.params
     if pp then
-      log('GARDEN RAW: ' .. tostring(dumpProto(pp)))
     end
   end)
   pcall(function()
@@ -4397,6 +4429,7 @@ function onGardenInfo(event)
     GARDEN_FREE = base.free_seed
     GARDEN_LUCKY = tonumber(base.lucky_seed) or GARDEN_LUCKY
     GARDEN_SCORE = tonumber(base.shop_score) or GARDEN_SCORE
+    GARDEN_STOLEN = tonumber(base.stolen_num) or GARDEN_STOLEN
     GARDEN_LIST = {}
     for _, it in pairs(p.list or {}) do
       local did = tonumber(it.district_id) or tonumber(it[1])
@@ -4416,15 +4449,12 @@ function onGardenInfo(event)
       local n = tonumber(b.buy_times)
       if sid then GARDEN_BUY_TIMES[sid] = n or 0 end
     end
-    log('GARDEN: list=' .. tostring(#GARDEN_LIST) .. ' free=' .. tostring(GARDEN_FREE)
-      .. ' score=' .. tostring(GARDEN_SCORE))
   end)
 end
 
 function onFreeSeed(event)
   pcall(function()
     GARDEN_FREE = false
-    log('GARDEN: free seeds received')
   end)
 end
 
@@ -4465,7 +4495,6 @@ local function gardenLimit(shop_id)
       end
     end
   end)
-  log('LIMIT ' .. tostring(shop_id) .. ' = ' .. tostring(lim))
   return lim
 end
 
@@ -4543,9 +4572,6 @@ local function gardenStatusText(stt)
 end
 
 function doPlantationTick(st)
-  log('PLANT TICK: st=' .. tostring(st ~= nil) .. ' pl=' .. tostring(st and st.plantation)
-    .. ' sell=' .. tostring(st and st.plantation_sell) .. ' list=' .. tostring(#GARDEN_LIST)
-    .. ' wait=' .. tostring(GARDEN_WAIT) .. ' done=' .. tostring(GARDEN_SELL_DONE))
   if not botFlagExists() then return end
   if not st or st.plantation ~= true then
     GARDEN_DENIED = {}
@@ -4558,6 +4584,7 @@ function doPlantationTick(st)
   local nowSrv = Time.time
   pcall(function() nowSrv = tonumber(xyd.getServerTime()) or Time.time end)
   GARDEN_STATS.err = false   -- ошибки считаем заново каждый тик
+  GARDEN_LAST_ERR = nil
 
   -- 1) бесплатные семена
   if GARDEN_FREE == true then
@@ -4602,7 +4629,6 @@ function doPlantationTick(st)
         msg.district_id = it.district_id
         xyd.Backend.get():request(xyd.mid.GET_PLANT_RESULT, msg)
       end)
-      log('GARDEN: участок ' .. tostring(it.district_id) .. ' в list с end_time=0 — пробую сбор')
     elseif et > 0 then
       if left <= 0 then
         pcall(function()
@@ -4624,8 +4650,6 @@ function doPlantationTick(st)
       end
     end
   end
-  log('S4: harvested=' .. tostring(harvested) .. ' nearest=' .. tostring(nearest)
-    .. ' n=' .. tostring(#GARDEN_LIST))
   if harvested > 0 then
     GARDEN_SELL_DONE = false   -- собрали новое: можно продавать
     saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
@@ -4688,16 +4712,120 @@ function doPlantationTick(st)
       gardenRequestInfo()
     else
       GARDEN_STATS.err = true
-      saveStatus('plantation', false, T('status.plantation.err_seeds'), 'error')
+      GARDEN_LAST_ERR = T('status.plantation.err_seeds')
+      saveStatus('plantation', false, GARDEN_LAST_ERR, 'error')
       return   -- ошибка: не перезаписываем финалом
     end
   end
 
-  log('S5: empty=' .. tostring(#empty) .. ' lucky=' .. tostring(GARDEN_LUCKY)
-    .. ' wait=' .. tostring(GARDEN_WAIT) .. ' done=' .. tostring(GARDEN_SELL_DONE))
+  -- 5.4) кража цветов у других игроков
+  if st.plantation_steal == true then
+    if (GARDEN_STOLEN or 0) >= 10 then
+      GARDEN_STEAL_LIMIT = true
+    end
+    if not GARDEN_STEAL_LIMIT then
+    local mm = xyd.ModelManager.get()
+    local am = mm:loadModel(xyd.ModelType.ALLIANCE_PLANTATION)
+    if not am then
+      saveStatus('plantation', false, T('status.plantation.steal_err'), 'error')
+      return
+    end
+
+    -- ждём ответ о саде игрока
+    if GARDEN_STEAL_MEMBER and (Time.time - GARDEN_STEAL_AT) > 2 then
+      local did, sid = nil, nil
+      pcall(function()
+        local cur = nil
+        pcall(function() cur = tonumber(am:getMemberID()) end)
+        if cur and cur ~= GARDEN_STEAL_MEMBER then return end
+        for _, v in pairs(am.memberDistrictList_ or {}) do
+          local d = tonumber(v.district_id)
+          local sd = tonumber(v.seed_id) or 0
+          if d and sd > 0 then
+            local k = tostring(GARDEN_STEAL_MEMBER) .. ':' .. tostring(d)
+            if not GARDEN_STEAL_DONE[k] then did, sid = d, sd break end
+          end
+        end
+      end)
+      if did then
+        local ok = pcall(function()
+          local msg = messages_pb.steal_member_garden_flower_req()
+          msg.member_id = GARDEN_STEAL_MEMBER
+          msg.district_id = did
+          xyd.Backend.get():request(xyd.mid.STEAL_MEMBER_GARDEN_FLOWER, msg)
+        end)
+        GARDEN_STEAL_DONE[tostring(GARDEN_STEAL_MEMBER) .. ':' .. tostring(did)] = true
+        if ok then
+          GARDEN_STOLEN = (GARDEN_STOLEN or 0) + 1
+          local fl = GARDEN_SEED_FLOWER[sid] or sid
+          local nm = itemName(fl)
+          local dup = false
+          for _, x in ipairs(GARDEN_STEAL_STATS) do
+            if x == nm then dup = true break end
+          end
+          if not dup then table.insert(GARDEN_STEAL_STATS, nm) end
+          saveStatus('plantation', true,
+            T('status.plantation.steal_progress', table.concat(GARDEN_STEAL_STATS, ', '), GARDEN_STOLEN), 'running')
+        else
+          saveStatus('plantation', false, T('status.plantation.steal_err'), 'error')
+        end
+        GARDEN_STEAL_MEMBER = nil
+      else
+        -- у игрока нечего брать — идём к следующему
+        GARDEN_STEAL_MEMBER = nil
+      end
+      return
+    end
+
+    -- выбираем следующего игрока
+    local pid = nil
+    pcall(function()
+      for _, v in pairs(am:getGardenList()) do
+        local mid = tonumber(v.player_id)
+        local cs = tonumber(v.can_steal_num) or 0
+        if mid and cs > 0 and not GARDEN_STEAL_DONE[tostring(mid)] then
+          pid = mid break
+        end
+      end
+    end)
+
+    if not pid then
+      -- список пуст или все обработаны: запрашиваем (не чаще раза в 3 с)
+      if #GARDEN_STEAL_STATS == 0 then
+        if Time.time - (GARDEN_STEAL_LIST_AT or 0) > 3 then
+          GARDEN_STEAL_LIST_AT = Time.time
+          pcall(function() am:requestAllianceGardenInfo() end)
+          saveStatus('plantation', true, T('status.plantation.steal_list'), 'running')
+          return
+        end
+        saveStatus('plantation', true, T('status.plantation.steal_nothing'), 'success')
+      else
+        local names = table.concat(GARDEN_STEAL_STATS, ', ')
+        saveStatus('plantation', true,
+          T('status.plantation.steal_done', names, GARDEN_STOLEN), 'success')
+        GARDEN_STEAL_STATS = {}
+      end
+      return
+    end
+
+    -- запрашиваем сад игрока
+    local okr = pcall(function()
+      local msg = messages_pb.get_member_garden_info_req()
+      msg.member_id = pid
+      xyd.Backend.get():request(xyd.mid.GET_MEMBER_GARDEN_INFO, msg)
+    end)
+    if okr then
+      GARDEN_STEAL_MEMBER = pid
+      GARDEN_STEAL_AT = Time.time
+      saveStatus('plantation', true, T('status.plantation.steal_look'), 'running')
+    else
+      GARDEN_STEAL_DONE[tostring(pid)] = true
+    end
+    return
+    end
+  end
+
   -- 5.5) продажа цветов (кроме нужных для бафов)
-  log('STEP6: sell=' .. tostring(st.plantation_sell) .. ' done=' .. tostring(GARDEN_SELL_DONE)
-    .. ' empty=' .. tostring(#empty) .. ' wait=' .. tostring(GARDEN_WAIT))
   -- если ответа нет > 3 с — считаем продажу успешной
   if GARDEN_SELL_PENDING and (Time.time - GARDEN_SELL_LAST) > 3 then
     GARDEN_SELL_PENDING = nil
@@ -4719,7 +4847,6 @@ function doPlantationTick(st)
         msg.item_num = 999
         xyd.Backend.get():request(xyd.mid.USE_RESOURCE_ITEM, msg)
       end)
-      log('SELL: ' .. tostring(next_id) .. ' ok=' .. tostring(ok))
       if ok then
         GARDEN_SELL_PENDING = next_id
         GARDEN_SELL_LAST = Time.time
@@ -4750,8 +4877,6 @@ function doPlantationTick(st)
       if not GARDEN_DENIED[shop_id] and not GARDEN_DONE[shop_id] then
         local limit = gardenLimit(shop_id)
         local have = tonumber(GARDEN_BUY_TIMES[shop_id]) or 0
-        log('BUY id=' .. tostring(shop_id) .. ' limit=' .. tostring(limit)
-          .. ' have=' .. tostring(have) .. ' score=' .. tostring(GARDEN_SCORE))
         -- если лимит неизвестен (0) — пробуем купить пачку (решает сервер)
         local left = math.max(0, limit - have)
         if limit == 0 then left = GARDEN_BUY_NUM end
@@ -4798,7 +4923,8 @@ function doPlantationTick(st)
       saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
     elseif noMoney then
       GARDEN_STATS.err = true
-      saveStatus('plantation', false, T('status.plantation.no_money'), 'error')
+      GARDEN_LAST_ERR = T('status.plantation.no_money')
+      saveStatus('plantation', false, GARDEN_LAST_ERR, 'error')
     else
       saveStatus('plantation', true, T('status.plantation.idle'), 'success')
     end
@@ -4812,6 +4938,9 @@ function doPlantationTick(st)
       if not nearest or it.end_time < nearest then nearest = it.end_time end
     end
   end
+  if GARDEN_STEAL_LIMIT then
+    table.insert(parts, T('status.plantation.steal_limit_line', GARDEN_STOLEN))
+  end
   if nearest then
     local left = nearest - nowSrv
     if left <= 120 then
@@ -4821,71 +4950,15 @@ function doPlantationTick(st)
     end
   end
   local ph = 'success'
-  if GARDEN_STATS.err then ph = 'error' end
+  if GARDEN_STATS.err then
+    ph = 'error'
+    if GARDEN_LAST_ERR then table.insert(parts, GARDEN_LAST_ERR) end
+  end
   saveStatus('plantation', ph == 'error', table.concat(parts, '\n'), ph)
 end
 
 
 local function update()
-  -- РАЗОВАЯ КОМАНДА: поиск модели инвентаря
-  do
-    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_invmodel"
-    local cf = io.open(cmdPath, "rb")
-    if cf then
-      cf:close()
-      pcall(function() os.remove(cmdPath) end)
-      log("CMD dump_invmodel")
-      pcall(function()
-        local mm = xyd.ModelManager.get()
-        local ids = { 21055386, 21055387, 21055388, 21055389, 21055390 }
-        local found = {}
-        local scanned = 0
-        for k, v in pairs(xyd.ModelType or {}) do
-          if type(v) == 'number' then
-            scanned = scanned + 1
-            local mdl = nil
-            pcall(function() mdl = mm:loadModel(v) end)
-            if mdl then
-              local hits = {}
-              for _, iid in ipairs(ids) do
-                for _, fn in ipairs({'getItemCount', 'getCount', 'getItemNum', 'getNum',
-                                     'getItemNumber', 'getCountByID', 'getItemCountByID'}) do
-                  local ok, val = pcall(function() return mdl[fn](mdl, iid) end)
-                  if ok and val ~= nil then
-                    table.insert(hits, fn .. '(' .. tostring(iid) .. ')=' .. tostring(val))
-                  end
-                end
-              end
-              if #hits > 0 then
-                table.insert(found, tostring(k) .. ': ' .. table.concat(hits, ' '))
-              end
-            end
-          end
-        end
-        log('INVMODEL scanned=' .. tostring(scanned) .. ' found=' .. tostring(#found))
-        for _, ln in ipairs(found) do log('INVMODEL ' .. ln) end
-      end)
-    end
-  end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
   if not updateSeenAt or Time.time - updateSeenAt > 10 then
     updateSeenAt = Time.time
     log('tick alive ' .. tostring(math.floor(Time.time)))
