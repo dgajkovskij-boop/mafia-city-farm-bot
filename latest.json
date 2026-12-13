@@ -12,8 +12,8 @@
     "sha256_main": "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
   },
   "agent": {
-    "version": "1.1.1",
-    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/agent-1.1.1/DiagAgent.exe",
-    "sha256": "dfcb5717138cc61254413a6c2be70cc5562676985f0a663a23a97268a1150d06"
+    "version": "1.1.2",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/agent-1.1.2/DiagAgent.exe",
+    "sha256": "ae8d5eed4369eb96cbe15dcf9702261173ec69788e0a23e656bfb57e1a921a28"
   }
 }
