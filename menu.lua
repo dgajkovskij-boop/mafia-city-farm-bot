@@ -16,6 +16,85 @@ local log = function(s)
   traceRaw(line)
 end
 
+-- VIP: отправка статуса по TCP на ПК (10.0.2.2:8765)
+TCP_KEYS = { vip = true, buffs = true, resources = true,
+             clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
+             criminal = true, mining = true, train = true, plantation = true,
+             plantation_steal = true, plantation_sell = true,
+             island_like = true, login = true }   -- статусы этих функций идут только по TCP
+TCP_LAST = TCP_LAST or {}
+local okFfi, ffi = pcall(require, "ffi")
+TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
+if okFfi and ffi then
+  pcall(function()
+    ffi.cdef[[
+      int socket(int domain, int type, int protocol);
+      int connect(int fd, const void *addr, unsigned int addrlen);
+      int send(int fd, const void *buf, unsigned int len, int flags);
+      int close(int fd);
+      int fcntl(int fd, int cmd, ...);
+      int select(int nfds, void *rfds, void *wfds, void *efds, void *tv);
+      unsigned short htons(unsigned short v);
+      unsigned int inet_addr(const char *cp);
+      int *__errno_location(void);
+      int write(int fd, const void *buf, unsigned int count);
+    ]]
+  end)
+end
+
+-- отправляет строку на ПК; неблокирующий connect + select(0.2s)
+-- ==== UDP: отправка статусов и приём команд (без блокировки) ====
+if okFfi and ffi then
+  pcall(ffi.cdef, [[
+    int socket(int domain, int type, int protocol);
+    long sendto(int sockfd, const void *buf, unsigned long len, int flags,
+                const void *dest_addr, unsigned int addrlen);
+    long recvfrom(int sockfd, void *buf, unsigned long len, int flags,
+                  void *src_addr, unsigned int *addrlen);
+    int close(int fd);
+    unsigned short htons(unsigned short hostshort);
+    unsigned int inet_addr(const char *cp);
+  ]])
+end
+
+UDP_STATE = UDP_STATE or { fd = -1 }
+
+-- Отправка датаграммы (не блокирует)
+function udpSend(txt)
+  if not (okFfi and ffi) then return false end
+  local ok = pcall(function()
+    local st = UDP_STATE
+    if not st.fd or st.fd < 0 then
+      st.fd = ffi.C.socket(2, 2, 0)          -- AF_INET, SOCK_DGRAM
+      if not st.fd or st.fd < 0 then return end
+    end
+    local addr = ffi.new("char[16]")
+    ffi.cast("uint16_t*", addr)[0] = 2
+    ffi.cast("uint16_t*", addr + 2)[0] = ffi.C.htons(TCP_PORT)
+    ffi.cast("uint32_t*", addr + 4)[0] = ffi.C.inet_addr(TCP_HOST)
+    ffi.C.sendto(st.fd, txt, #txt, 0, addr, 16)
+  end)
+  return ok
+end
+
+-- Приём ответа (MSG_DONTWAIT — не ждёт)
+function udpPoll()
+  if not (okFfi and ffi) then return end
+  local st = UDP_STATE
+  if not st.fd or st.fd < 0 then return end
+  pcall(function()
+    local buf = ffi.new("char[8192]")
+    local n = ffi.C.recvfrom(st.fd, buf, 8192, 0x40, nil, nil)
+    if n and n > 0 then
+      UDP_DBG = 'n=' .. tostring(n)
+      pcall(applyServerReply, ffi.string(buf, n))
+    elseif (Time.time - (UDP_LASTLOG or 0)) > 5 then
+      UDP_LASTLOG = Time.time
+      log('UDP poll: n=' .. tostring(n) .. ' fd=' .. tostring(st.fd))
+    end
+  end)
+end
+
 local buttons = {}
 local saveStatus
 local criminalRemain
@@ -85,8 +164,49 @@ local BOT_FLAG = "/sdcard/Android/data/com.yottagames.hdfy/files/bot_on"
 local lastBotCheck = 0
 local botFlagState = nil
 
+-- Состояние, полученное от бота по TCP (старт/стоп)
+TCP_STATE = TCP_STATE or { seen = false, on = false }
+
+local SETTINGS_PATH = "/sdcard/Android/data/com.yottagames.hdfy/files/mod_settings.json"
+
+-- Применяет ответ бота: bot_on и настройки
+function applyServerReply(resp)
+  if type(resp) ~= "string" or #resp == 0 then return end
+  if resp:find('"bot_on":null', 1, true) then
+    TCP_STATE.seen = false
+  else
+    TCP_STATE.seen = true
+    TCP_STATE.on = resp:find('"bot_on":true', 1, true) ~= nil
+  end
+  local si = resp:find('"settings":{', 1, true)
+  if not si then log('UDP: no settings in reply (' .. tostring(#resp) .. ')') end
+  if si then
+    local j = resp:find('{', si, true)
+    if j then
+      local depth, k = 0, j
+      while k <= #resp do
+        local c = resp:sub(k, k)
+        if c == '{' then
+          depth = depth + 1
+        elseif c == '}' then
+          depth = depth - 1
+          if depth == 0 then
+            local obj = resp:sub(j, k)
+            local f = io.open(SETTINGS_PATH, "wb")
+            if f then f:write(obj); f:close(); log('UDP: settings saved ' .. tostring(#obj))
+            else log('UDP: settings open failed') end
+            break
+          end
+        end
+        k = k + 1
+      end
+    end
+  end
+end
+
 -- Проверяет наличие файла bot_on (бот включён).
 local function botFlagExists()
+  if TCP_STATE.seen then return TCP_STATE.on and true or false end
   local f = io.open(BOT_FLAG, "rb")
   if f then
     f:close()
@@ -190,9 +310,18 @@ local function readSettings()
     table.insert(pb, tonumber(id))
   end
   local lang2 = text:match('"lang"%s*:%s*"(%a+)"') or 'ru'
+  local islandLikeIds = {}
+  for i = 1, 4 do
+    local idv = tonumber(text:match('"island_like_id_' .. i .. '"%s*:%s*"?(%d+)'))
+    local chk = pick("island_like_chk_" .. i)
+    if idv and chk then table.insert(islandLikeIds, idv) end
+  end
   return { resources = pick("resources"), attack = pick("attack"),
            plantation = pick("plantation"), plantation_sell = pick("plantation_sell"),
            plantation_steal = pick("plantation_steal"), plantation_buy = pb,
+           island_like = pick("island_like"),
+           island_like_mode = (text:match('"island_like_mode"%s*:%s*"(%a+)"') or 'rank'),
+           island_like_ids = islandLikeIds,
            criminal = pick("criminal"), criminal_mode = mode, criminal_level = lvl,
            criminal_merc_type = mercType, criminal_formation = formation,
            criminal_attack_limit = attackLimit,
@@ -221,6 +350,18 @@ local statusUid = nil
 saveStatus = function(key, ok, text, state)
   local st = state or (ok and "success" or "error")
   local pid = currentPlayerId()
+  if TCP_KEYS[key] then
+    -- VIP/усиления: только TCP, без файла и adb
+    TCP_LAST[key] = { ok = ok and true or false, text = tostring(text or ""),
+                      state = tostring(st), ts = os.time() }
+    local txt = tostring(text or "")
+    txt = txt:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+    local payload = string.format(
+      '{"key":"%s","ok":%s,"text":"%s","ts":%d,"state":"%s","uid":"%s"}',
+      key, ok and "true" or "false", txt, os.time(), tostring(st), tostring(pid))
+    pcall(udpSend, payload)
+    return
+  end
   if statusUid ~= pid then
     statusUid = pid
     statusTable = {}
@@ -2210,7 +2351,7 @@ function clanAssistDone(action, extra)
   CLAN_ASSIST.sent = CLAN_ASSIST.sent + 1
   CLAN_ASSIST.at = Time.time
   log('CLAN_ASSIST: ' .. tostring(action) .. ' ' .. tostring(extra))
-  saveStatus('clan_invest', true, 'совместные: ' .. tostring(action) .. ' ('
+  saveStatus('clan_assist', true, 'совместные: ' .. tostring(action) .. ' ('
     .. tostring(CLAN_ASSIST.sent) .. ')', 'running')
 end
 
@@ -2427,7 +2568,7 @@ function doClanAssistTick(st)
     end
     if (CLAN_ASSIST.reqCount or 0) >= 3
        and Time.time - (CLAN_ASSIST.firstReqAt or 0) > 10 then
-      saveStatus('clan_assist', false, T('status.clan.joint_none'), 'error')
+      saveStatus('clan_assist', true, T('status.clan.joint_none'), 'success')
       CLAN_ASSIST.done = true
     else
       saveStatus('clan_assist', true, T('status.clan.joint_loading'), 'running')
@@ -4237,6 +4378,13 @@ STR = {
     ['status.plantation.steal_limit']   = 'кража: сегодня украдено %d/10 — лимит',
     ['status.plantation.steal_limit_line'] = 'кража: сегодня украдено %d/10 — лимит исчерпан',
     ['status.plantation.steal_err']     = 'кража: ошибка',
+    ['status.island_like.limit']    = 'лайки: сегодня %d/%d — лимит исчерпан',
+    ['status.island_like.nothing']  = 'лайки: нечего лайкать',
+    ['status.island_like.progress'] = 'лайки: ставлю игроку %d (%d/3) · сегодня %d/%d',
+    ['status.island_like.no_model'] = 'лайки: нет данных острова',
+    ['status.island_like.err']      = 'лайки: ошибка',
+    ['status.island_like.loading']  = 'лайки: запрашиваю рейтинг…',
+
 
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
     ['status.plantation.plant']    = 'посажено: %d',
@@ -4326,6 +4474,13 @@ STR = {
     ['status.plantation.steal_limit']   = 'steal: %d/10 today — limit',
     ['status.plantation.steal_limit_line'] = 'steal: %d/10 today — limit reached',
     ['status.plantation.steal_err']     = 'steal: error',
+    ['status.island_like.limit']    = 'likes: %d/%d today — limit reached',
+    ['status.island_like.nothing']  = 'likes: nothing to like',
+    ['status.island_like.progress'] = 'likes: player %d (%d/3) · today %d/%d',
+    ['status.island_like.no_model'] = 'likes: no island data',
+    ['status.island_like.err']      = 'likes: error',
+    ['status.island_like.loading']  = 'likes: requesting rank list…',
+
 
     ['status.plantation.buy_list']     = 'bought: %s · points left %d',
     ['status.plantation.plant']    = 'planted: %d',
@@ -4571,6 +4726,87 @@ local function gardenStatusText(stt)
   return table.concat(parts, '\n')
 end
 
+ISLAND_LIKE_DONE = ISLAND_LIKE_DONE or {}
+ISLAND_LIKE_ERR = ISLAND_LIKE_ERR or {}
+
+function doIslandLikeTick(st)
+  if not botFlagExists() then return end
+  if not st or st.island_like ~= true then return end
+  if not gameReady() then return end
+
+  local mm = xyd.ModelManager.get()
+  local mdl = mm:loadModel(xyd.ModelType.ISLAND)
+  if not mdl then
+    saveStatus('island_like', false, T('status.island_like.no_model'), 'error')
+    return
+  end
+
+  local limit = tonumber(mdl.likeLimit_) or 10
+  local today = tonumber(mdl.todayLikeTimes_) or 0
+  if today >= limit then
+    saveStatus('island_like', true, T('status.island_like.limit', today, limit), 'success')
+    return
+  end
+
+  -- очередь: сначала указанные игроки, потом рейтинг
+  local queue = {}
+  if st.island_like_mode == 'custom' then
+    for _, id in ipairs(st.island_like_ids or {}) do table.insert(queue, id) end
+  end
+  local rl = mdl.rankList_
+  local rl1 = rl and rl[1]
+  if rl1 and type(rl1.rank_list) == 'table' then
+    for _, v in pairs(rl1.rank_list) do
+      local id = tonumber(v.id)
+      if id then table.insert(queue, id) end
+    end
+  end
+
+  -- есть ли рейтинг
+  local hasRank = (rl1 and type(rl1.rank_list) == 'table' and next(rl1.rank_list) ~= nil)
+
+  -- выбираем первого, кому ещё можно (до 3 в день), и кто не в ошибке
+  local target = nil
+  for _, id in ipairs(queue) do
+    local c = ISLAND_LIKE_DONE[id] or 0
+    if c < 3 and not ISLAND_LIKE_ERR[id] then target = id break end
+  end
+  if not target then
+    -- указанные закончились, а рейтинга нет — просим
+    if not hasRank then
+      if Time.time - (ISLAND_RANK_AT or 0) > 3 then
+        ISLAND_RANK_AT = Time.time
+        local okR, errR = pcall(function()
+          local msg = messages_pb.mafia_island_get_rank_list_req()
+          msg.rank_type = 1
+          xyd.Backend.get():request(xyd.mid.MAFIA_ISLAND_GET_RANK_LIST, msg)
+        end)
+        if okR then
+          saveStatus('island_like', true, T('status.island_like.loading'), 'running')
+        else
+          saveStatus('island_like', false, T('status.island_like.err') .. ': ' .. tostring(errR), 'error')
+        end
+        return
+      end
+    end
+    saveStatus('island_like', true, T('status.island_like.nothing'), 'success')
+    return
+  end
+
+  local cnt = (ISLAND_LIKE_DONE[target] or 0) + 1
+  local ok, err = pcall(function()
+    local msg = messages_pb.mafia_island_like_other_req()
+    msg.to_player_id = target
+    xyd.Backend.get():request(xyd.mid.MAFIA_ISLAND_LIKE_OTHER, msg)
+  end)
+  if ok then
+    ISLAND_LIKE_DONE[target] = cnt
+    saveStatus('island_like', true, T('status.island_like.progress', target, cnt, today + 1, limit), 'running')
+  else
+    saveStatus('island_like', false, T('status.island_like.err') .. ': ' .. tostring(err), 'error')
+  end
+end
+
 function doPlantationTick(st)
   if not botFlagExists() then return end
   if not st or st.plantation ~= true then
@@ -4727,7 +4963,7 @@ function doPlantationTick(st)
     local mm = xyd.ModelManager.get()
     local am = mm:loadModel(xyd.ModelType.ALLIANCE_PLANTATION)
     if not am then
-      saveStatus('plantation', false, T('status.plantation.steal_err'), 'error')
+      saveStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
       return
     end
 
@@ -4764,10 +5000,10 @@ function doPlantationTick(st)
             if x == nm then dup = true break end
           end
           if not dup then table.insert(GARDEN_STEAL_STATS, nm) end
-          saveStatus('plantation', true,
+          saveStatus('plantation_steal', true,
             T('status.plantation.steal_progress', table.concat(GARDEN_STEAL_STATS, ', '), GARDEN_STOLEN), 'running')
         else
-          saveStatus('plantation', false, T('status.plantation.steal_err'), 'error')
+          saveStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
         end
         GARDEN_STEAL_MEMBER = nil
       else
@@ -4795,13 +5031,13 @@ function doPlantationTick(st)
         if Time.time - (GARDEN_STEAL_LIST_AT or 0) > 3 then
           GARDEN_STEAL_LIST_AT = Time.time
           pcall(function() am:requestAllianceGardenInfo() end)
-          saveStatus('plantation', true, T('status.plantation.steal_list'), 'running')
+          saveStatus('plantation_steal', true, T('status.plantation.steal_list'), 'running')
           return
         end
-        saveStatus('plantation', true, T('status.plantation.steal_nothing'), 'success')
+        saveStatus('plantation_steal', true, T('status.plantation.steal_nothing'), 'success')
       else
         local names = table.concat(GARDEN_STEAL_STATS, ', ')
-        saveStatus('plantation', true,
+        saveStatus('plantation_steal', true,
           T('status.plantation.steal_done', names, GARDEN_STOLEN), 'success')
         GARDEN_STEAL_STATS = {}
       end
@@ -4817,7 +5053,7 @@ function doPlantationTick(st)
     if okr then
       GARDEN_STEAL_MEMBER = pid
       GARDEN_STEAL_AT = Time.time
-      saveStatus('plantation', true, T('status.plantation.steal_look'), 'running')
+      saveStatus('plantation_steal', true, T('status.plantation.steal_look'), 'running')
     else
       GARDEN_STEAL_DONE[tostring(pid)] = true
     end
@@ -4850,7 +5086,7 @@ function doPlantationTick(st)
       if ok then
         GARDEN_SELL_PENDING = next_id
         GARDEN_SELL_LAST = Time.time
-        saveStatus('plantation', true, T('status.plantation.sell_wait'), 'running')
+        saveStatus('plantation_sell', true, T('status.plantation.sell_wait'), 'running')
         return
       end
     else
@@ -4864,7 +5100,7 @@ function doPlantationTick(st)
       end
       GARDEN_STATS.sell = real
       if #real > 0 then
-        saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
+        saveStatus('plantation_sell', true, gardenStatusText(GARDEN_STATS), 'running')
       end
     end
   end
@@ -4959,6 +5195,86 @@ end
 
 
 local function update()
+
+  -- приём команд по UDP (не блокирует)
+  pcall(udpPoll)
+  if (Time.time - (UDP_LOG_AT or 0)) > 5 then
+    UDP_LOG_AT = Time.time
+    log('UPD udp: fd=' .. tostring(UDP_STATE and UDP_STATE.fd)
+      .. ' dbg=' .. tostring(UDP_DBG))
+  end
+
+  -- VIP: переотправка последнего статуса (раз в 10 с)
+  do
+    if (Time.time - (VIP_SENT_AT or 0)) > 1 then
+      VIP_SENT_AT = Time.time
+      local _nk = 0
+      for _ in pairs(TCP_LAST) do _nk = _nk + 1 end
+      log('TCP BEAT: keys=' .. tostring(_nk) .. ' ready=' .. tostring(gameReady())
+        .. ' vipDone=' .. tostring(vipDone) .. ' buffsDone=' .. tostring(buffsDone))
+      local items = {}
+      for key, v in pairs(TCP_LAST) do
+        local txt = v.text or ""
+        txt = txt:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+        items[#items + 1] = string.format(
+          '{"key":"%s","ok":%s,"text":"%s","ts":%d,"state":"%s"}',
+          key, v.ok and "true" or "false", txt, v.ts or os.time(),
+          tostring(v.state or "success"))
+      end
+      local _now = Time.time
+      if #items > 0 or (_now - (UDP_HELLO_AT or 0)) > 2 then
+        UDP_HELLO_AT = _now
+        local _uid = "unknown"
+        pcall(function() _uid = currentPlayerId() or "unknown" end)
+        pcall(udpSend, '{"uid":"' .. tostring(_uid) .. '","batch":['
+          .. table.concat(items, ",") .. ']}')
+      end
+    end
+  end
+
+
+  -- ТЕСТ: сеть из мода
+  do
+    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/test_net"
+    local cf = io.open(cmdPath, "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove(cmdPath) end)
+      log("CMD test_net")
+      local okF, ffi = pcall(require, "ffi")
+      log('NET ffi: ok=' .. tostring(okF) .. ' type=' .. type(ffi))
+      if okF and ffi then
+        local okC, errC = pcall(function()
+          ffi.cdef[[
+            int socket(int domain, int type, int protocol);
+            int connect(int sockfd, const void *addr, unsigned int addrlen);
+            int send(int sockfd, const void *buf, unsigned int len, int flags);
+            int close(int fd);
+            unsigned short htons(unsigned short hostshort);
+            unsigned int inet_addr(const char *cp);
+          ]]
+          local SOCK_STREAM = 1
+          local AF_INET = 2
+          local sock = ffi.C.socket(AF_INET, SOCK_STREAM, 0)
+          log('NET socket=' .. tostring(sock))
+          if sock >= 0 then
+            local addr = ffi.new("char[16]")
+            ffi.copy(addr, "\2\0", 2)             -- sa_family = AF_INET
+            ffi.cast("unsigned short*", addr + 2)[0] = ffi.C.htons(8765)
+            ffi.cast("unsigned int*", addr + 4)[0] = ffi.C.inet_addr("10.0.2.2")
+            local rc = ffi.C.connect(sock, addr, 16)
+            log('NET connect rc=' .. tostring(rc))
+            ffi.C.close(sock)
+          end
+        end)
+        log('NET test: ok=' .. tostring(okC) .. ' err=' .. tostring(errC))
+      end
+      local okS, sock2 = pcall(require, "socket")
+      log('NET luasocket: ok=' .. tostring(okS))
+    end
+  end
+
+
   if not updateSeenAt or Time.time - updateSeenAt > 10 then
     updateSeenAt = Time.time
     log('tick alive ' .. tostring(math.floor(Time.time)))
@@ -5397,9 +5713,11 @@ local function update()
         -- тренировка войск
         pcall(doTrainTick, st)
         -- усиления производства
-        pcall(doBuffsTick, st)
+        local okB, errB = pcall(doBuffsTick, st)
+        if not okB then log('BUFFS ERR: ' .. tostring(errB)) end
         -- VIP
-        pcall(doVipTick, st)
+        local okV, errV = pcall(doVipTick, st)
+        if not okV then log('VIP ERR: ' .. tostring(errV)) end
         -- клан: инвестиции
         pcall(doClanTick, st)
         -- клан: совместные задания
@@ -5408,6 +5726,7 @@ local function update()
         pcall(doClanHelpTick, st)
         -- клан: подарки клана (склад альянса)
         pcall(doClanGiftsTick, st)
+      pcall(doIslandLikeTick, st)
         -- добыча ресурсов из настроек морды (карточка «Добыча ресурсов»)
         if st and (st.mining ~= miningPrevOn or st.mining_type ~= miningPrevType
                    or st.mining_level ~= miningPrevLevel) then
