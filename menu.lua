@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -229,6 +229,20 @@ local function currentPlayerId()
     local n = tonumber(pid)
     if n and n > 0 then return tostring(n) end
   end
+  -- запасной источник: глобальный id игрока (xyd.Global.playerID)
+  if not pid then
+    pcall(function()
+      local g = xyd.Global and xyd.Global.playerID
+      if g then
+        local n = tonumber(g)
+        if n and n > 0 then pid = n end
+      end
+    end)
+  end
+  if pid then
+    local n = tonumber(pid)
+    if n and n > 0 then return tostring(n) end
+  end
   return ""
 end
 
@@ -340,6 +354,11 @@ local function readSettings()
            clan_assist_gold = pick("clan_assist_gold"),
            vip = pick("vip"),
            rewards = pick("rewards"),
+           sign = pick("sign"),
+           prison = pick("prison"),
+           prison_difficulty = tonumber(text:match('"prison_difficulty"%s*:%s*(%d+)')) or 1,
+           prison_formation = tonumber(text:match('"prison_formation"%s*:%s*(%d+)')) or 0,
+           prison_sweep = pick("prison_sweep"),
            vip_auto_renew = pick("vip_auto_renew"), vip_daily_sign = pick("vip_daily_sign"),
            boost_cargo = pick("boost_cargo"), boost_cash = pick("boost_cash"),
            boost_ammo = pick("boost_ammo"), boost_metal = pick("boost_metal"),
@@ -4406,6 +4425,29 @@ STR = {
     ['status.black_market.no_model'] = 'чёрный рынок: нет данных',
     ['status.black_market.loading']  = 'чёрный рынок: запрашиваю данные…',
     ['status.black_market.err']      = 'чёрный рынок: ошибка',
+    ['status.sign.already']   = 'отметился сегодня (день %d)',
+    ['status.sign.claim']     = 'отмечаюсь (день %d)…',
+    ['status.sign.loading']   = 'отметка: запрашиваю данные…',
+    ['status.sign.no_model']  = 'отметка: нет данных',
+    ['status.sign.err']       = 'отметка: ошибка',
+    ['status.prison.loading']   = 'тюрьма: запрашиваю данные…',
+    ['status.prison.no_model']  = 'тюрьма: нет данных',
+    ['status.prison.assign']    = 'тюрьма: назначаю войска (формирование %s)…',
+    ['status.prison.no_troops'] = 'тюрьма: в формировании %s нет войск',
+    ['status.prison.no_battle'] = 'тюрьма: войска не назначены',
+    ['status.prison.sweep']     = 'тюрьма: зачистка до уровня %s (Тили %s)…',
+    ['status.prison.sweep_na']  = 'тюрьма: зачистка недоступна',
+    ['status.prison.buff_skip'] = 'тюрьма: баффы не беру (пропуск)…',
+    ['status.prison.fight']     = 'тюрьма: бой · сложность %s · уровень %s',
+    ['status.prison.next_layer']= 'тюрьма: следующий уровень…',
+    ['status.prison.lost']      = 'тюрьма: поражение — остановлено (уровень %s)',
+    ['status.prison.all_clear'] = 'тюрьма: всё пройдено (уровень %s)',
+    ['status.prison.err']       = 'тюрьма: ошибка',
+    ['status.prison.start_layer'] = 'тюрьма: начинаю новый слой…',
+    ['status.prison.form_auto'] = 'как в игре',
+    ['status.prison.diff1']     = 'Простой',
+    ['status.prison.diff2']     = 'Средний',
+    ['status.prison.diff3']     = 'Сложный',
 
 
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
@@ -4519,6 +4561,29 @@ STR = {
     ['status.black_market.no_model'] = 'black market: no data',
     ['status.black_market.loading']  = 'black market: requesting data…',
     ['status.black_market.err']      = 'black market: error',
+    ['status.sign.already']   = 'signed in today (day %d)',
+    ['status.sign.claim']     = 'signing in (day %d)…',
+    ['status.sign.loading']   = 'sign-in: requesting data…',
+    ['status.sign.no_model']  = 'sign-in: no data',
+    ['status.sign.err']       = 'sign-in: error',
+    ['status.prison.loading']   = 'prison: requesting data…',
+    ['status.prison.no_model']  = 'prison: no data',
+    ['status.prison.assign']    = 'prison: assigning troops (formation %s)…',
+    ['status.prison.no_troops'] = 'prison: formation %s has no troops',
+    ['status.prison.no_battle'] = 'prison: troops not assigned',
+    ['status.prison.sweep']     = 'prison: sweeping to layer %s (stamina %s)…',
+    ['status.prison.sweep_na']  = 'prison: sweep unavailable',
+    ['status.prison.buff_skip'] = 'prison: skipping buffs…',
+    ['status.prison.fight']     = 'prison: fight · %s · layer %s',
+    ['status.prison.next_layer']= 'prison: next layer…',
+    ['status.prison.lost']      = 'prison: defeat — stopped (layer %s)',
+    ['status.prison.all_clear'] = 'prison: all cleared (layer %s)',
+    ['status.prison.err']       = 'prison: error',
+    ['status.prison.start_layer'] = 'prison: starting new layer…',
+    ['status.prison.form_auto'] = 'game default',
+    ['status.prison.diff1']     = 'Simple',
+    ['status.prison.diff2']     = 'Medium',
+    ['status.prison.diff3']     = 'Hard',
 
 
     ['status.plantation.buy_list']     = 'bought: %s · points left %d',
@@ -5070,6 +5135,344 @@ function doBlackMarketTick(st)
   else
     saveStatus('black_market', false, T('status.black_market.err') .. ': ' .. tostring(err), 'error')
     log('BM: err ' .. tostring(err))
+  end
+end
+
+
+-- ===== ОТМЕТИТЬСЯ (ежедневные поставки, SIGN_DAILY) =====
+SIGN_AT = SIGN_AT or 0
+SIGN_REQ_AT = SIGN_REQ_AT or 0
+
+function doSignTick(st)
+  if not botFlagExists() then return end
+  if not st or st.rewards ~= true or st.sign ~= true then return end
+  if not gameReady() then return end
+
+  local pm = playerModel()
+  if not pm then
+    saveStatus('sign', false, T('status.sign.no_model'), 'error')
+    return
+  end
+
+  local info = nil
+  pcall(function() info = pm:getDailySignedInfo() end)
+  if not info then
+    saveStatus('sign', false, T('status.sign.no_model'), 'error')
+    return
+  end
+
+  local tableID = nil
+  pcall(function() tableID = info:getTableID() end)
+  if not tableID or tableID == 0 then
+    if Time.time - SIGN_REQ_AT > 5 then
+      SIGN_REQ_AT = Time.time
+      pcall(function()
+        local msg = messages_pb.get_daily_signed_info_req()
+        xyd.Backend.get():request(xyd.mid.GET_DAILY_SIGNED_INFO, msg)
+      end)
+    end
+    saveStatus('sign', true, T('status.sign.loading'), 'running')
+    return
+  end
+
+  local lastTime = nil
+  pcall(function() lastTime = info:getLastTime() end)
+  local day = 0
+  pcall(function() day = xyd.tables.newSigned:getDay(tableID) or 0 end)
+
+  if lastTime and lastTime >= 0 then
+    saveStatus('sign', true, T('status.sign.already', day), 'success')
+    return
+  end
+
+  if Time.time - SIGN_AT < 2.5 then return end
+
+  local giftID = nil
+  pcall(function()
+    local gifts = xyd.tables.newSigned:getGiftIDs(tableID)
+    if gifts and #gifts > 0 then giftID = gifts[1] end
+  end)
+
+  SIGN_AT = Time.time
+  local ok, err = pcall(function()
+    local msg = messages_pb.sign_daily_req()
+    if giftID then msg.gift_id = giftID end
+    xyd.Backend.get():request(xyd.mid.SIGN_DAILY, msg)
+  end)
+  if ok then
+    saveStatus('sign', true, T('status.sign.claim', day), 'running')
+    log('SIGN: request day=' .. tostring(day) .. ' gift=' .. tostring(giftID))
+  else
+    saveStatus('sign', false, T('status.sign.err') .. ': ' .. tostring(err), 'error')
+    log('SIGN: err ' .. tostring(err))
+  end
+end
+
+
+-- ===== ТЮРЬМА (underground_prison, «Beauty PVE») =====
+PRISON_AT = PRISON_AT or 0
+PRISON_ASSIGN_AT = PRISON_ASSIGN_AT or 0
+PRISON_FORM_SENT = PRISON_FORM_SENT or nil
+PRISON_SWEEP_TRY = PRISON_SWEEP_TRY or false
+PRISON_BATTLE_AT = PRISON_BATTLE_AT or 0
+PRISON_BATTLE_TRIES = PRISON_BATTLE_TRIES or 0
+PRISON_CFG = PRISON_CFG or nil
+PRISON_LAST_LOG = PRISON_LAST_LOG or ''
+
+local function prisonModelInstance()
+  local ok, m = pcall(function()
+    return xyd.ModelManager.get():loadModel(xyd.ModelType.UNDERGROUND_PRISON)
+  end)
+  if ok and m then return m end
+  return nil
+end
+
+-- герои «как в игре» (как их подбирает окно марша по умолчанию)
+local function prisonDefaultHeroes()
+  local ids = {}
+  pcall(function()
+    local hm = xyd.ModelManager.get():loadModel(xyd.ModelType.HERO)
+    local maxNum = nil
+    pcall(function() maxNum = xyd.getHeroAndSeasonHeroMaxMarchNum(xyd.getHeroMaxMarchNum(), nil) end)
+    local r = { hm:getCanUseHeroIDsByMarchType(nil, nil, nil, maxNum) }
+    if r and r[1] then ids = r[1] end
+  end)
+  return ids or {}
+end
+
+-- назначает войска тюрьмы: формирование 1..6 или «как в игре» (0)
+local function prisonSendAssign(form)
+  local army = {}
+  if form and form > 0 then
+    pcall(function() army = buildFormationArmy(form) or {} end)
+  else
+    pcall(function() army = buildDefaultArmy() or {} end)
+  end
+  if #army == 0 then return false, 'no_troops' end
+  local msg = messages_pb.set_beauty_pve_battle_info_req()
+  for _, it in ipairs(army) do
+    local a = messages_pb.army_list_info()
+    a.army_id = it.id
+    a.army_num = it.num
+    table.insert(msg.army_list, a)
+  end
+  if form and form > 0 then
+    pcall(function()
+      local fm = xyd.ModelManager.get():loadModel(xyd.ModelType.FORMATION)
+      local info = fm and fm:getInfoByID(form) or nil
+      if not info then return end
+      local hids = {}
+      pcall(function() hids = info:getHeroIDs() or {} end)
+      local hmodel = nil
+      pcall(function() hmodel = xyd.ModelManager.get():loadModel(xyd.ModelType.HERO) end)
+      for _, hid in ipairs(hids) do
+        local skip = false
+        pcall(function() skip = xyd.checkIfHelicopter(hid) == true end)
+        if not skip then
+          local canGo = true
+          if hmodel then
+            pcall(function() canGo = hmodel:canHeroMarchOutByEnergy(hid) ~= false end)
+          end
+          if canGo then table.insert(msg.hero_list, hid) end
+        end
+      end
+    end)
+  else
+    local hids = prisonDefaultHeroes()
+    for _, hid in ipairs(hids) do
+      table.insert(msg.hero_list, hid)
+    end
+  end
+  xyd.Backend.get():request(xyd.mid.SET_BEAUTY_PVE_BATTLE_INFO, msg)
+  return true, #army, #msg.hero_list
+end
+
+function doPrisonTick(st)
+  if not botFlagExists() then return end
+  if not st or st.prison ~= true then
+    PRISON_CFG = nil
+    PRISON_FORM_SENT = nil
+    PRISON_SWEEP_TRY = false
+    PRISON_AT = 0
+    PRISON_BATTLE_AT = 0
+    PRISON_BATTLE_TRIES = 0
+    PRISON_LAST_LOG = ''
+    PRISON_INFO_TRIES = 0
+    return
+  end
+  if not gameReady() then return end
+
+  local diff = tonumber(st.prison_difficulty) or 1
+  if diff < 1 or diff > 3 then diff = 1 end
+  local form = tonumber(st.prison_formation) or 0
+  local sweepWanted = st.prison_sweep == true
+  local formName = (form > 0) and tostring(form) or T('status.prison.form_auto')
+  local cfg = tostring(diff) .. '|' .. tostring(form) .. '|' .. tostring(sweepWanted)
+  if PRISON_CFG ~= cfg then
+    PRISON_CFG = cfg
+    PRISON_FORM_SENT = nil
+    PRISON_SWEEP_TRY = false
+    PRISON_AT = 0
+    PRISON_BATTLE_AT = 0
+    PRISON_BATTLE_TRIES = 0
+    PRISON_LAST_LOG = ''
+    PRISON_INFO_TRIES = 0
+  end
+
+  local m = prisonModelInstance()
+  if not m then
+    saveStatus('prison', false, T('status.prison.no_model'), 'error')
+    return
+  end
+
+  -- 1) назначение войск: один раз за конфиг (формирование 1..6; либо «как в игре»,
+  --    если войска не назначены). Отказ сервера (лимит дня) — не ошибка.
+  local assigned = false
+  pcall(function() assigned = m:isSelectedMarch() == true end)
+  local needAssign = false
+  if form > 0 then
+    needAssign = (PRISON_FORM_SENT ~= form)
+  else
+    needAssign = (not assigned) and (PRISON_FORM_SENT ~= 0)
+  end
+  if needAssign then
+    if Time.time - (PRISON_ASSIGN_AT or 0) > 3 then
+      PRISON_ASSIGN_AT = Time.time
+      local okA, okRes, errRes = pcall(prisonSendAssign, form)
+      if okA and okRes == false and errRes == 'no_troops' then
+        saveStatus('prison', false, T('status.prison.no_troops', formName), 'error')
+        return
+      end
+      if not okA then log('PRISON: assign err ' .. tostring(okRes)) end
+      PRISON_FORM_SENT = form
+      log('PRISON: assign form=' .. tostring(form) .. ' ok=' .. tostring(okA))
+      saveStatus('prison', true, T('status.prison.assign', formName), 'running')
+    end
+    return
+  end
+
+  -- 2) данные тюрьмы; если их нет (аккаунт ещё не начинал) — как игра:
+  --    окно боя вызывает START_BEAUTY_PVE_NEW_LAYER
+  local layer = nil
+  pcall(function() layer = m:getCurrLayer() end)
+  local stepNow = nil
+  pcall(function() stepNow = m:getCurrStep() end)
+  if not layer or not stepNow then
+    if Time.time - (PRISON_AT or 0) > 5 then
+      PRISON_AT = Time.time
+      PRISON_INFO_TRIES = (PRISON_INFO_TRIES or 0) + 1
+      if PRISON_INFO_TRIES >= 3 then
+        PRISON_INFO_TRIES = 0
+        log('PRISON: нет данных — начинаю новый слой')
+        pcall(function() m:requestStartNewLayer() end)
+        saveStatus('prison', true, T('status.prison.start_layer'), 'running')
+        return
+      end
+      pcall(function() m:requestGameInfo() end)
+    end
+    saveStatus('prison', true, T('status.prison.loading'), 'running')
+    return
+  end
+  PRISON_INFO_TRIES = 0
+
+  -- 2) зачистка — один раз при старте функции
+  if sweepWanted and not PRISON_SWEEP_TRY then
+    PRISON_SWEEP_TRY = true
+    local stS, target, stamina = nil, nil, nil
+    pcall(function() stS, target, stamina = m:getSweepPreview() end)
+    if stS == 1 then
+      PRISON_AT = Time.time
+      local okS, errS = pcall(function()
+        local _, tgt = m:getSweepState()
+        m:requestSweepLayer(tgt)
+      end)
+      if okS then
+        saveStatus('prison', true, T('status.prison.sweep', tostring(target or 0), tostring(stamina or 0)), 'running')
+      else
+        saveStatus('prison', false, T('status.prison.err') .. ': ' .. tostring(errS), 'error')
+      end
+      return
+    else
+      log('PRISON: sweep unavailable status=' .. tostring(stS))
+      saveStatus('prison', true, T('status.prison.sweep_na'), 'running')
+    end
+  end
+
+  -- 3) долг по баффам зачистки — отклоняем (баффы не берём)
+  local sb = nil
+  pcall(function() sb = m:getSweepBuffs() end)
+  if sb and #sb > 0 then
+    if Time.time - (PRISON_AT or 0) > 2 then
+      PRISON_AT = Time.time
+      pcall(function() m:requestAbortAllSweepBuffs() end)
+    end
+    saveStatus('prison', true, T('status.prison.buff_skip'), 'running')
+    return
+  end
+
+  -- 4) бои
+  local step = nil
+  pcall(function() step = m:getCurrStep() end)
+  local allClear = false
+  pcall(function() allClear = m:isAllClear() == true end)
+  local dbg = tostring(layer) .. '/' .. tostring(step) .. '/' .. tostring(assigned) .. '/' .. tostring(allClear) .. '/' .. diff
+  if dbg ~= PRISON_LAST_LOG then
+    PRISON_LAST_LOG = dbg
+    log('PRISON: layer=' .. tostring(layer) .. ' step=' .. tostring(step)
+        .. ' march=' .. tostring(assigned) .. ' clear=' .. tostring(allClear) .. ' diff=' .. diff)
+  end
+  if allClear then
+    saveStatus('prison', true, T('status.prison.all_clear', tostring(layer or 0)), 'success')
+    return
+  end
+
+  if step == 3 then   -- LOSE_CONTINUE: поражение — стоп
+    saveStatus('prison', false, T('status.prison.lost', tostring(layer or 0)), 'error')
+    return
+  end
+
+  if step ~= 0 then PRISON_BATTLE_TRIES = 0 end
+
+  if step == 0 and PRISON_BATTLE_AT > 0 and (Time.time - PRISON_BATTLE_AT) < 15 then
+    return
+  end
+
+  if Time.time - (PRISON_AT or 0) < 3 then return end
+  PRISON_AT = Time.time
+
+  if step == 1 then   -- CHOOSING_BUFF: баффы не берём — пропуск
+    local okB, errB = pcall(function() m:requestChooseBuff(-1, nil) end)
+    if okB then
+      saveStatus('prison', true, T('status.prison.buff_skip'), 'running')
+    else
+      saveStatus('prison', false, T('status.prison.err') .. ': ' .. tostring(errB), 'error')
+    end
+    return
+  end
+
+  if step == 2 or step == 4 then   -- LAYER_FINISH / CHOOSE_BUFF_FINISH
+    local okN, errN = pcall(function() m:requestStartNewLayer() end)
+    if okN then
+      saveStatus('prison', true, T('status.prison.next_layer', tostring(layer or 0)), 'running')
+    else
+      saveStatus('prison', false, T('status.prison.err') .. ': ' .. tostring(errN), 'error')
+    end
+    return
+  end
+
+  -- бой (LAYER_START); войска могут быть уже назначены ранее — просто пробуем
+  if PRISON_BATTLE_TRIES >= 5 then
+    saveStatus('prison', false, T('status.prison.battle_fail'), 'error')
+    return
+  end
+  PRISON_BATTLE_TRIES = PRISON_BATTLE_TRIES + 1
+  PRISON_BATTLE_AT = Time.time
+  local okF, errF = pcall(function() m:requestBattle(diff) end)
+  if okF then
+    saveStatus('prison', true, T('status.prison.fight', T('status.prison.diff' .. tostring(diff)), tostring(layer or 0)), 'running')
+    log('PRISON: battle layer=' .. tostring(layer) .. ' diff=' .. tostring(diff) .. ' try=' .. tostring(PRISON_BATTLE_TRIES))
+  else
+    saveStatus('prison', false, T('status.prison.err') .. ': ' .. tostring(errF), 'error')
   end
 end
 
@@ -5998,6 +6401,8 @@ local function update()
         pcall(doDailyRewardsTick, st)
         pcall(doTimingRewardTick, st)
         pcall(doBlackMarketTick, st)
+        pcall(doSignTick, st)
+        pcall(doPrisonTick, st)
         -- добыча ресурсов из настроек морды (карточка «Добыча ресурсов»)
         if st and (st.mining ~= miningPrevOn or st.mining_type ~= miningPrevType
                    or st.mining_level ~= miningPrevLevel) then
