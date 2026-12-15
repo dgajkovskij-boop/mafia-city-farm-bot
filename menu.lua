@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -320,6 +320,10 @@ local function readSettings()
            plantation = pick("plantation"), plantation_sell = pick("plantation_sell"),
            plantation_steal = pick("plantation_steal"), plantation_buy = pb,
            island_like = pick("island_like"),
+           daily_rewards = pick("daily_rewards"),
+           timing_reward = pick("timing_reward"),
+           black_market = pick("black_market"),
+           black_market_type = tonumber(text:match('"black_market_type"%s*:%s*(%d+)')) or 1,
            island_like_mode = (text:match('"island_like_mode"%s*:%s*"(%a+)"') or 'rank'),
            island_like_ids = islandLikeIds,
            criminal = pick("criminal"), criminal_mode = mode, criminal_level = lvl,
@@ -335,6 +339,7 @@ local function readSettings()
            clan_help = pick("clan_help"), clan_gifts = pick("clan_gifts"),
            clan_assist_gold = pick("clan_assist_gold"),
            vip = pick("vip"),
+           rewards = pick("rewards"),
            vip_auto_renew = pick("vip_auto_renew"), vip_daily_sign = pick("vip_daily_sign"),
            boost_cargo = pick("boost_cargo"), boost_cash = pick("boost_cash"),
            boost_ammo = pick("boost_ammo"), boost_metal = pick("boost_metal"),
@@ -1966,7 +1971,7 @@ local function doVipTick(st)
     vipSignDone = false; vipRenewDone = false; vipSignReqAt = nil
     return
   end
-  if not st or st.vip ~= true then
+  if not st or st.rewards ~= true or st.vip ~= true then
     vipDone = false; vipSignAt = nil; vipRenewAt = nil
     vipSignDone = false; vipRenewDone = false; vipSignReqAt = nil
     return
@@ -4384,6 +4389,23 @@ STR = {
     ['status.island_like.no_model'] = 'лайки: нет данных острова',
     ['status.island_like.err']      = 'лайки: ошибка',
     ['status.island_like.loading']  = 'лайки: запрашиваю рейтинг…',
+    ['status.daily_rewards.nothing']  = 'награды: нечего забирать (очки %d, забрано %d/%d)',
+    ['status.daily_rewards.claim']    = 'награды: забираю за %d очков (доступно %d, очки %d)',
+    ['status.daily_rewards.no_model'] = 'награды: нет данных',
+    ['status.daily_rewards.loading']  = 'награды: запрашиваю данные…',
+    ['status.daily_rewards.err']      = 'награды: ошибка',
+    ['status.daily_rewards.stuck']    = 'награды: не удалось забрать за %d очков',
+    ['status.timing_reward.wait']     = 'малышка: следующая награда через %s',
+    ['status.timing_reward.claim']    = 'малышка: забираю награду…',
+    ['status.timing_reward.no_model'] = 'малышка: нет данных',
+    ['status.timing_reward.err']      = 'малышка: ошибка',
+    ['status.timing_reward.stuck']    = 'малышка: не удалось забрать награду',
+    ['status.black_market.nothing']  = 'чёрный рынок: бесплатные обмены закончились (сегодня %d)',
+    ['status.black_market.full']     = 'чёрный рынок: лимит на сегодня исчерпан (обменов %d)',
+    ['status.black_market.claim']    = 'чёрный рынок: обмен «%s» (бесплатно осталось %d, сегодня %d)',
+    ['status.black_market.no_model'] = 'чёрный рынок: нет данных',
+    ['status.black_market.loading']  = 'чёрный рынок: запрашиваю данные…',
+    ['status.black_market.err']      = 'чёрный рынок: ошибка',
 
 
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
@@ -4480,6 +4502,23 @@ STR = {
     ['status.island_like.no_model'] = 'likes: no island data',
     ['status.island_like.err']      = 'likes: error',
     ['status.island_like.loading']  = 'likes: requesting rank list…',
+    ['status.daily_rewards.nothing']  = 'rewards: nothing to claim (points %d, claimed %d/%d)',
+    ['status.daily_rewards.claim']    = 'rewards: claiming %d points (%d available, points %d)',
+    ['status.daily_rewards.no_model'] = 'rewards: no data',
+    ['status.daily_rewards.loading']  = 'rewards: requesting data…',
+    ['status.daily_rewards.err']      = 'rewards: error',
+    ['status.daily_rewards.stuck']    = 'rewards: failed to claim %d points',
+    ['status.timing_reward.wait']     = 'girl: next reward in %s',
+    ['status.timing_reward.claim']    = 'girl: claiming reward…',
+    ['status.timing_reward.no_model'] = 'girl: no data',
+    ['status.timing_reward.err']      = 'girl: error',
+    ['status.timing_reward.stuck']    = 'girl: failed to claim reward',
+    ['status.black_market.nothing']  = 'black market: no free trades left (today %d)',
+    ['status.black_market.full']     = 'black market: daily limit reached (trades %d)',
+    ['status.black_market.claim']    = 'black market: exchanging "%s" (free left %d, today %d)',
+    ['status.black_market.no_model'] = 'black market: no data',
+    ['status.black_market.loading']  = 'black market: requesting data…',
+    ['status.black_market.err']      = 'black market: error',
 
 
     ['status.plantation.buy_list']     = 'bought: %s · points left %d',
@@ -4804,6 +4843,233 @@ function doIslandLikeTick(st)
     saveStatus('island_like', true, T('status.island_like.progress', target, cnt, today + 1, limit), 'running')
   else
     saveStatus('island_like', false, T('status.island_like.err') .. ': ' .. tostring(err), 'error')
+  end
+end
+
+
+-- ===== ЕЖЕДНЕВНЫЕ НАГРАДЫ: забрать доступные по накопленным очкам =====
+DAILY_REWARD_AT = DAILY_REWARD_AT or 0
+DAILY_REWARD_POINT = DAILY_REWARD_POINT or nil
+DAILY_REWARD_TRIES = DAILY_REWARD_TRIES or {}
+DAILY_REWARD_FAIL = DAILY_REWARD_FAIL or {}
+DAILY_REWARD_INFO_AT = DAILY_REWARD_INFO_AT or 0
+
+function doDailyRewardsTick(st)
+  if not botFlagExists() then return end
+  if not st or st.rewards ~= true or st.daily_rewards ~= true then return end
+  if not gameReady() then return end
+
+  local mm = xyd.ModelManager.get()
+  local mdl = mm:loadModel(xyd.ModelType.DAILYACTIVITY)
+  if not mdl then
+    saveStatus('daily_rewards', false, T('status.daily_rewards.no_model'), 'error')
+    return
+  end
+
+  local state = mdl.rewardState_
+  if not state or next(state) == nil then
+    if Time.time - DAILY_REWARD_INFO_AT > 5 then
+      DAILY_REWARD_INFO_AT = Time.time
+      pcall(function()
+        local msg = messages_pb.get_daily_mission_info_req()
+        xyd.Backend.get():request(xyd.mid.GET_DAILY_MISSION_INFO, msg)
+      end)
+    end
+    saveStatus('daily_rewards', true, T('status.daily_rewards.loading'), 'running')
+    return
+  end
+
+  local now = Time.time
+  for p, t in pairs(DAILY_REWARD_FAIL) do
+    if now - t > 300 then DAILY_REWARD_FAIL[p] = nil end
+  end
+
+  local points = tonumber(mdl.points_) or 0
+  local conf = mdl:getScoreConf(mdl) or {}
+  local claimable = {}
+  local collected = 0
+  for i = 1, #conf do
+    local v = tonumber(state[i])
+    if v == -1 then
+      collected = collected + 1
+    elseif conf[i] <= points and not DAILY_REWARD_FAIL[conf[i]] then
+      table.insert(claimable, conf[i])
+    end
+  end
+
+  if #claimable == 0 then
+    saveStatus('daily_rewards', true,
+      T('status.daily_rewards.nothing', points, collected, #conf), 'success')
+    return
+  end
+
+  local point = claimable[1]
+
+  if now - DAILY_REWARD_AT < 2.5 then return end
+
+  if DAILY_REWARD_POINT == point and (DAILY_REWARD_TRIES[point] or 0) >= 2 then
+    DAILY_REWARD_FAIL[point] = now
+    DAILY_REWARD_TRIES[point] = 0
+    saveStatus('daily_rewards', false, T('status.daily_rewards.stuck', point), 'error')
+    log('DAILY: не удалось забрать за ' .. tostring(point))
+    return
+  end
+
+  DAILY_REWARD_AT = now
+  DAILY_REWARD_POINT = point
+  DAILY_REWARD_TRIES[point] = (DAILY_REWARD_TRIES[point] or 0) + 1
+
+  local ok, err = pcall(function()
+    local msg = messages_pb.get_daily_mission_reward_req()
+    msg.point = point
+    xyd.Backend.get():request(xyd.mid.GET_DAILY_MISSION_REWARD, msg)
+  end)
+  if ok then
+    saveStatus('daily_rewards', true,
+      T('status.daily_rewards.claim', point, #claimable, points), 'running')
+    log('DAILY: claim point=' .. tostring(point) .. ' available=' .. #claimable .. ' points=' .. points)
+  else
+    saveStatus('daily_rewards', false, T('status.daily_rewards.err') .. ': ' .. tostring(err), 'error')
+    log('DAILY: err ' .. tostring(err))
+  end
+end
+
+
+-- ===== ЗАЩИТА МАЛЫШКИ (timing reward) =====
+TIMING_REWARD_AT = TIMING_REWARD_AT or 0
+TIMING_REWARD_TRIES = TIMING_REWARD_TRIES or 0
+TIMING_REWARD_FAIL_UNTIL = TIMING_REWARD_FAIL_UNTIL or 0
+TIMING_REWARD_LAST_NEXT = TIMING_REWARD_LAST_NEXT or nil
+
+function doTimingRewardTick(st)
+  if not botFlagExists() then return end
+  if not st or st.rewards ~= true or st.timing_reward ~= true then return end
+  if not gameReady() then return end
+
+  local pm = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_PLAYER)
+  if not pm then
+    saveStatus('timing_reward', false, T('status.timing_reward.no_model'), 'error')
+    return
+  end
+
+  local okN, nextTime = pcall(function() return pm:getTimingRewardNextTime() end)
+  nextTime = okN and tonumber(nextTime) or 0
+  local now = tonumber(xyd.getServerTime()) or Time.time
+  local rest = nextTime - now
+
+  if rest > 0 then
+    saveStatus('timing_reward', true,
+      T('status.timing_reward.wait', fmtTime(rest)), 'success')
+    return
+  end
+
+  if Time.time < TIMING_REWARD_FAIL_UNTIL then
+    saveStatus('timing_reward', false, T('status.timing_reward.stuck'), 'error')
+    return
+  end
+
+  if Time.time - TIMING_REWARD_AT < 2.5 then return end
+
+  if TIMING_REWARD_LAST_NEXT == nextTime and TIMING_REWARD_TRIES >= 2 then
+    TIMING_REWARD_FAIL_UNTIL = Time.time + 300
+    TIMING_REWARD_TRIES = 0
+    saveStatus('timing_reward', false, T('status.timing_reward.stuck'), 'error')
+    log('TIMING: не удалось забрать (next=' .. tostring(nextTime) .. ')')
+    return
+  end
+  if TIMING_REWARD_LAST_NEXT ~= nextTime then
+    TIMING_REWARD_LAST_NEXT = nextTime
+    TIMING_REWARD_TRIES = 0
+  end
+
+  TIMING_REWARD_AT = Time.time
+  TIMING_REWARD_TRIES = TIMING_REWARD_TRIES + 1
+  local ok, err = pcall(function()
+    local msg = messages_pb.get_timing_reward_req()
+    xyd.Backend.get():request(xyd.mid.GET_TIMING_REWARD, msg)
+  end)
+  if ok then
+    saveStatus('timing_reward', true, T('status.timing_reward.claim'), 'running')
+    log('TIMING: claim next=' .. tostring(nextTime) .. ' now=' .. tostring(now))
+  else
+    saveStatus('timing_reward', false, T('status.timing_reward.err') .. ': ' .. tostring(err), 'error')
+    log('TIMING: err ' .. tostring(err))
+  end
+end
+
+
+-- ===== ТОРГОВЛЯ НА ЧЕРНОМ РЫНКЕ (wish_window / ModelType.WISH) =====
+BLACK_MARKET_AT = BLACK_MARKET_AT or 0
+BLACK_MARKET_INFO_AT = BLACK_MARKET_INFO_AT or 0
+BLACK_MARKET_NAMES = { 'Карго', 'Наличные', 'Чеки', 'Амуниция', 'Металл' }
+
+function doBlackMarketTick(st)
+  if not botFlagExists() then return end
+  if not st or st.rewards ~= true or st.black_market ~= true then return end
+  if not gameReady() then return end
+
+  local mdl = xyd.ModelManager.get():loadModel(xyd.ModelType.WISH)
+  if not mdl then
+    saveStatus('black_market', false, T('status.black_market.no_model'), 'error')
+    return
+  end
+
+  if not mdl.wishInfoLoaded_ then
+    if Time.time - BLACK_MARKET_INFO_AT > 5 then
+      BLACK_MARKET_INFO_AT = Time.time
+      pcall(function()
+        local msg = messages_pb.get_wish_info_req()
+        xyd.Backend.get():request(xyd.mid.GET_WISH_INFO, msg)
+      end)
+    end
+    saveStatus('black_market', true, T('status.black_market.loading'), 'running')
+    return
+  end
+
+  local freeWish = tonumber(mdl.freeWish_) or 0
+  local totalWish = tonumber(mdl.totalWish_) or 0
+  local todayWish = tonumber(mdl.todayWish_) or 0
+
+  if totalWish <= 0 then
+    saveStatus('black_market', true, T('status.black_market.full', todayWish), 'success')
+    return
+  end
+  if freeWish <= 0 then
+    saveStatus('black_market', true, T('status.black_market.nothing', todayWish), 'success')
+    return
+  end
+
+  if Time.time - BLACK_MARKET_AT < 2.5 then return end
+
+  local idx = tonumber(st.black_market_type) or 1
+  if idx < 1 or idx > 5 then idx = 1 end
+  local codes = {
+    xyd.ResourceCode.WOOD, xyd.ResourceCode.FOOD, xyd.ResourceCode.STEEL,
+    xyd.ResourceCode.IRON, xyd.ResourceCode.MITHRIL
+  }
+
+  local buildingID = 14
+  pcall(function()
+    local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
+    local info = bm:getBuildingInfoByCategory(xyd.CityBuildingType.TREVI_FOUNTAIN)
+    if info then buildingID = info:getID() end
+  end)
+
+  BLACK_MARKET_AT = Time.time
+  local ok, err = pcall(function()
+    local msg = messages_pb.wish_for_resource_req()
+    msg.building_id = buildingID
+    msg.resource_code = codes[idx]
+    xyd.Backend.get():request(xyd.mid.WISH_FOR_RESOURCE, msg)
+  end)
+  if ok then
+    saveStatus('black_market', true,
+      T('status.black_market.claim', BLACK_MARKET_NAMES[idx], freeWish, todayWish), 'running')
+    log('BM: wish type=' .. tostring(idx) .. ' code=' .. tostring(codes[idx])
+        .. ' free=' .. freeWish .. ' total=' .. totalWish)
+  else
+    saveStatus('black_market', false, T('status.black_market.err') .. ': ' .. tostring(err), 'error')
+    log('BM: err ' .. tostring(err))
   end
 end
 
@@ -5194,6 +5460,7 @@ function doPlantationTick(st)
 end
 
 
+
 local function update()
 
   -- приём команд по UDP (не блокирует)
@@ -5475,6 +5742,7 @@ local function update()
     end
   end
 
+
   -- команда: сбор на ферму 6 уровня
   do
     local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/farm6"
@@ -5727,6 +5995,9 @@ local function update()
         -- клан: подарки клана (склад альянса)
         pcall(doClanGiftsTick, st)
       pcall(doIslandLikeTick, st)
+        pcall(doDailyRewardsTick, st)
+        pcall(doTimingRewardTick, st)
+        pcall(doBlackMarketTick, st)
         -- добыча ресурсов из настроек морды (карточка «Добыча ресурсов»)
         if st and (st.mining ~= miningPrevOn or st.mining_type ~= miningPrevType
                    or st.mining_level ~= miningPrevLevel) then
