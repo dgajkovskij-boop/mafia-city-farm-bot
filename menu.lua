@@ -6469,7 +6469,66 @@ function doActiveSkillsTick(st)
 end
 
 
+-- ===== ошибки загрузки e:NNN: перехват окна LoadingAlertWindow =====
+ALERT_HOOK = ALERT_HOOK or { done = false, at = 0 }
+
+function alertParseCode(...)
+  local n = select('#', ...)
+  for i = 1, n do
+    local v = select(i, ...)
+    if type(v) == 'string' and v:find('(e:', 1, true) then
+      local c = v:match('%(e:(%d+)%)')
+      if c then return c, v end
+    end
+  end
+  return nil, nil
+end
+
+function tryHookAlertWindow()
+  local a = ALERT_HOOK
+  if a.done then return end
+  if Time.time - (a.at or 0) < 5 then return end
+  a.at = Time.time
+  pcall(function()
+    local cls = xyd and xyd.LoadingAlertWindow
+    if not cls then return end
+    local holder = nil
+    if type(cls) == 'table' and type(cls.Show) == 'function' then
+      holder = cls
+    end
+    if not holder and type(cls) == 'table' and type(cls.get) == 'function' then
+      local inst = nil
+      pcall(function() inst = cls.get() end)
+      if type(inst) == 'table' then
+        local mt = getmetatable(inst)
+        if type(mt) == 'table' and type(mt.__index) == 'table' and type(mt.__index.Show) == 'function' then
+          holder = mt.__index
+        elseif type(inst.Show) == 'function' then
+          holder = inst
+        end
+      end
+    end
+    if not holder or type(holder.Show) ~= 'function' then return end
+    local orig = holder.Show
+    holder.Show = function(self, ...)
+      local _args = { ... }
+      pcall(function()
+        local code, text = alertParseCode(unpack(_args))
+        if code then
+          START_ERR_CODE = code
+          saveStatus('login', false, 'ошибка входа (e:' .. code .. ')', 'error', { err_code = 'e:' .. code })
+          log('START ERROR: e:' .. code .. ' | ' .. tostring(text))
+        end
+      end)
+      return orig(self, ...)
+    end
+    a.done = true
+    log('ALERT HOOK: ok')
+  end)
+end
+
 local function update()
+  pcall(tryHookAlertWindow)
 
   -- приём команд по UDP (не блокирует)
   pcall(udpPoll)
