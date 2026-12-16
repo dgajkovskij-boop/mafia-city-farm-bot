@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -362,6 +362,15 @@ local function readSettings()
            vip_auto_renew = pick("vip_auto_renew"), vip_daily_sign = pick("vip_daily_sign"),
            boost_cargo = pick("boost_cargo"), boost_cash = pick("boost_cash"),
            boost_ammo = pick("boost_ammo"), boost_metal = pick("boost_metal"),
+           city_buff = pick("city_buff"),
+           city_buff_production = pick("city_buff_production"),
+           city_buff_shield = pick("city_buff_shield"),
+           city_buff_robbery = pick("city_buff_robbery"),
+           gems = pick("gems"),
+           gems_color = (text:match('"gems_color"%s*:%s*"(%a+)"') or 'grey'),
+           gems_name = (text:match('"gems_name"%s*:%s*"([%w_]+)"') or 'random'),
+           active_skills = pick("active_skills"),
+           active_skills_list = (text:match('"active_skills_list"%s*:%s*"([%d,]*)"') or ''),
            boost_chips = pick("boost_chips"), boost_civi = pick("boost_civi") }
 end
 
@@ -371,7 +380,7 @@ local criminalMarchAt = nil
 local statusTable = {}
 local statusUid = nil
 
-saveStatus = function(key, ok, text, state)
+saveStatus = function(key, ok, text, state, extra)
   local st = state or (ok and "success" or "error")
   local pid = currentPlayerId()
   if TCP_KEYS[key] then
@@ -380,9 +389,22 @@ saveStatus = function(key, ok, text, state)
                       state = tostring(st), ts = os.time() }
     local txt = tostring(text or "")
     txt = txt:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', '\\r'):gsub('\t', '\\t')
+    local extraTxt = ''
+    if extra then
+      for ek, ev in pairs(extra) do
+        if type(ev) == 'number' then
+          extraTxt = extraTxt .. string.format(',"%s":%d', tostring(ek), math.floor(ev))
+        elseif type(ev) == 'boolean' then
+          extraTxt = extraTxt .. string.format(',"%s":%s', tostring(ek), ev and 'true' or 'false')
+        else
+          extraTxt = extraTxt .. string.format(',"%s":"%s"', tostring(ek),
+            tostring(ev):gsub('\\', '\\\\'):gsub('"', '\\"'))
+        end
+      end
+    end
     local payload = string.format(
-      '{"key":"%s","ok":%s,"text":"%s","ts":%d,"state":"%s","uid":"%s"}',
-      key, ok and "true" or "false", txt, os.time(), tostring(st), tostring(pid))
+      '{"key":"%s","ok":%s,"text":"%s","ts":%d,"state":"%s","uid":"%s"%s}',
+      key, ok and "true" or "false", txt, os.time(), tostring(st), tostring(pid), extraTxt)
     pcall(udpSend, payload)
     return
   end
@@ -1869,7 +1891,7 @@ end
 -- Тик: усиления
 local function doBuffsTick(st)
   if not botFlagExists() then buffsDone = false; buffPending = nil; return end
-  if not st or st.buffs ~= true then buffsDone = false; buffPending = nil; return end
+  if not st or st.city_buff ~= true or st.city_buff_production ~= true then buffsDone = false; buffPending = nil; return end
   if buffsDone then return end
   if not gameReady() then return end
 
@@ -2911,6 +2933,14 @@ local function wrapDispatcher()
                   ec = p.error_code or p.code or (p.error and p.error.code)
                 end
                 log('ERR ' .. tostring(n) .. ' code=' .. tostring(ec))
+              if p and tonumber(p.err_mid) == 39 then
+                log('BUY_ITEM ERR code=' .. tostring(ec))
+                if tonumber(ec) == 2011 then
+                  CITYBUFF = CITYBUFF or {}
+                  CITYBUFF.noGold = true
+                  log('CITYBUFF: недостаточно золота (buy_item)')
+                end
+              end
                 pcall(function()
                   if (ec == 5001 or ec == 1101) and GARDEN_SELL_PENDING then
                     GARDEN_SELL_DENIED[GARDEN_SELL_PENDING] = true
@@ -4441,6 +4471,7 @@ STR = {
     ['status.prison.fight']     = 'тюрьма: бой · сложность %s · уровень %s',
     ['status.prison.next_layer']= 'тюрьма: следующий уровень…',
     ['status.prison.lost']      = 'тюрьма: поражение — остановлено (уровень %s)',
+    ['status.prison.battle_fail'] = 'тюрьма: бой не запустился',
     ['status.prison.all_clear'] = 'тюрьма: всё пройдено (уровень %s)',
     ['status.prison.err']       = 'тюрьма: ошибка',
     ['status.prison.start_layer'] = 'тюрьма: начинаю новый слой…',
@@ -4450,6 +4481,35 @@ STR = {
     ['status.prison.diff3']     = 'Сложный',
 
 
+    ['status.city_buff.active']       = 'есть (%s)',
+    ['status.city_buff.none']         = 'нет',
+    ['status.city_buff.no_gold']      = 'недостаточно золота',
+    ['status.active_skills.loading']   = 'навыки: запрашиваю данные…',
+    ['status.active_skills.none']      = 'навыки: не выбраны',
+    ['status.active_skills.no_model']  = 'навыки: нет данных',
+    ['status.active_skills.wait']      = 'навыки: жду ответа…',
+    ['status.active_skills.use']       = 'навыки: использую %s',
+    ['status.active_skills.done']      = 'навыки: использованы (%s)',
+    ['status.active_skills.cd']        = 'навыки: на перезарядке',
+    ['status.active_skills.err']       = 'навыки: ошибка',
+    ['status.gems.loading']           = 'самоцветы: загружаю…',
+    ['status.gems.wait']              = 'самоцветы: жду ответа…',
+    ['status.gems.collect']           = 'самоцветы: забираю готовые…',
+    ['status.gems.fill']              = 'самоцветы: ставлю в очередь (%d/%d)…',
+    ['status.gems.full']              = 'самоцветы: очередь заполнена (%d/%d)',
+    ['status.gems.no_item']           = 'самоцветы: нечего производить',
+    ['status.gems.no_model']          = 'самоцветы: нет данных',
+    ['status.gems.err']               = 'самоцветы: ошибка',
+    ['status.city_buff.idle']         = 'бонус базы: нечего делать',
+    ['status.city_buff.activating']   = 'бонус базы: активирую…',
+    ['status.city_buff.buying']       = 'бонус базы: покупаю за золото…',
+    ['status.city_buff.buy_fail']     = 'бонус базы: не удалось купить за золото',
+    ['status.city_buff.shield_ok']    = 'щит: есть (%s)',
+    ['status.city_buff.shield_none']  = 'щит: нет',
+    ['status.city_buff.robbery_ok']   = 'скорость грабежа: есть (%s)',
+    ['status.city_buff.robbery_none'] = 'скорость грабежа: нет',
+    ['status.city_buff.no_item']      = 'бонус базы: нет предмета',
+    ['status.city_buff.err']          = 'бонус базы: ошибка активации',
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
     ['status.plantation.plant']    = 'посажено: %d',
     ['status.plantation.no_seeds'] = 'нет семян',
@@ -4577,6 +4637,7 @@ STR = {
     ['status.prison.fight']     = 'prison: fight · %s · layer %s',
     ['status.prison.next_layer']= 'prison: next layer…',
     ['status.prison.lost']      = 'prison: defeat — stopped (layer %s)',
+    ['status.prison.battle_fail'] = 'prison: battle did not start',
     ['status.prison.all_clear'] = 'prison: all cleared (layer %s)',
     ['status.prison.err']       = 'prison: error',
     ['status.prison.start_layer'] = 'prison: starting new layer…',
@@ -4588,6 +4649,35 @@ STR = {
 
     ['status.plantation.buy_list']     = 'bought: %s · points left %d',
     ['status.plantation.plant']    = 'planted: %d',
+    ['status.city_buff.active']       = 'active (%s)',
+    ['status.city_buff.none']         = 'none',
+    ['status.city_buff.no_gold']      = 'not enough gold',
+    ['status.active_skills.loading']   = 'skills: loading...',
+    ['status.active_skills.none']      = 'skills: none selected',
+    ['status.active_skills.no_model']  = 'skills: no data',
+    ['status.active_skills.wait']      = 'skills: waiting...',
+    ['status.active_skills.use']       = 'skills: using %s',
+    ['status.active_skills.done']      = 'skills: used (%s)',
+    ['status.active_skills.cd']        = 'skills: on cooldown',
+    ['status.active_skills.err']       = 'skills: error',
+    ['status.gems.loading']           = 'gems: loading...',
+    ['status.gems.wait']              = 'gems: waiting...',
+    ['status.gems.collect']           = 'gems: collecting finished...',
+    ['status.gems.fill']              = 'gems: adding to queue (%d/%d)...',
+    ['status.gems.full']              = 'gems: queue full (%d/%d)',
+    ['status.gems.no_item']           = 'gems: nothing to produce',
+    ['status.gems.no_model']          = 'gems: no data',
+    ['status.gems.err']               = 'gems: error',
+    ['status.city_buff.idle']         = 'base bonus: nothing to do',
+    ['status.city_buff.activating']   = 'base bonus: activating...',
+    ['status.city_buff.buying']       = 'base bonus: buying for gold...',
+    ['status.city_buff.buy_fail']     = 'base bonus: could not buy for gold',
+    ['status.city_buff.shield_ok']    = 'shield: active (%s)',
+    ['status.city_buff.shield_none']  = 'shield: off',
+    ['status.city_buff.robbery_ok']   = 'plunder speed: active (%s)',
+    ['status.city_buff.robbery_none'] = 'plunder speed: off',
+    ['status.city_buff.no_item']      = 'base bonus: no item',
+    ['status.city_buff.err']          = 'base bonus: activation error',
     ['status.plantation.no_seeds'] = 'no seeds',
     ['status.plantation.err_seeds'] = 'error: no seeds',
     ['status.plantation.done']     = 'all done',
@@ -5427,7 +5517,7 @@ function doPrisonTick(st)
   end
 
   if step == 3 then   -- LOSE_CONTINUE: поражение — стоп
-    saveStatus('prison', false, T('status.prison.lost', tostring(layer or 0)), 'error')
+    saveStatus('prison', true, T('status.prison.lost', tostring(layer or 0)), 'success')
     return
   end
 
@@ -5864,6 +5954,492 @@ end
 
 
 
+
+-- ===== БОНУС БАЗЫ: щит и бонус к скорости грабежа =====
+-- (глобальные, чтобы не упираться в лимит 200 локалов LuaJIT)
+CITYBUFF = CITYBUFF or {}
+CITYBUFF.SHIELD_TYPE = 50000    -- xyd.CityBuffType.WAR_PROTECTION
+CITYBUFF.ROBBERY_TYPE = 50006   -- xyd.CityBuffType.GATHER_SPEED_UP
+CITYBUFF.SHIELD_ITEMS = { 21030002, 21030003, 21030004, 21030005, 21056210, 21056211 }
+CITYBUFF.ROBBERY_ITEMS = { 21030018, 21030019 }
+CITYBUFF.MARGIN = 180           -- обновлять щит, когда до конца <= 3 минут
+CITYBUFF.pending = CITYBUFF.pending or nil
+CITYBUFF.buy = CITYBUFF.buy or nil
+CITYBUFF.errAt = CITYBUFF.errAt or 0
+
+function cityBuffRemain(buffType)
+  local r = 0
+  pcall(function()
+    local bi = playerModel():getBuffInfo()
+    local now = tonumber(xyd.getServerTime()) or 0
+    local e = tonumber(bi:getCityBuffEndTimeByType(buffType)) or 0
+    if e > now then r = e - now end
+  end)
+  return math.floor(r)
+end
+
+function cityBuffItemNum(itemID)
+  local n = 0
+  pcall(function()
+    local bp = playerModel():getBackpack()
+    n = tonumber(bp:getItemNum(itemID)) or 0
+  end)
+  return n
+end
+
+function cityBuffItemDuration(itemID)
+  local t = 0
+  pcall(function()
+    local bid = xyd.tables.item:getPara2(itemID)
+    if bid then
+      t = tonumber(xyd.tables.citybuff:getTime(bid)) or 0
+    end
+  end)
+  return t
+end
+
+function cityBuffUse(itemID)
+  local ok, err = pcall(function()
+    local msg = messages_pb.use_backpack_items_req()
+    local it = messages_pb.use_items_info()
+    it.item_id = itemID
+    it.item_num = 1
+    table.insert(msg.item_list, it)
+    xyd.Backend.get():request(xyd.mid.USE_BACKPACK_ITEMS, msg)
+  end)
+  if not ok then log('CITYBUFF: use err ' .. tostring(err)) end
+  return ok
+end
+
+function cityBuffBuyItem(itemID)
+  local ok, err = pcall(function()
+    local msg = messages_pb.buy_item_req()
+    msg.item_id = itemID
+    msg.item_num = 1
+    xyd.Backend.get():request(xyd.mid.BUY_ITEM, msg)
+  end)
+  if not ok then log('CITYBUFF: buy err ' .. tostring(err)) end
+  return ok
+end
+
+-- самый «долгий» предмет из списка (среди имеющихся или для покупки)
+function cityBuffPick(items, onlyAvailable)
+  local best, bestT = nil, -1
+  for _, id in ipairs(items) do
+    if (not onlyAvailable) or cityBuffItemNum(id) > 0 then
+      local t = cityBuffItemDuration(id)
+      if t > bestT then best, bestT = id, t end
+    end
+  end
+  if onlyAvailable and best == nil then return nil end
+  if best == nil then return items[1] end
+  return best
+end
+
+function doCityBuffTick(st)
+  local cb = CITYBUFF
+  cb.st = cb.st or {}
+  if not botFlagExists() then cb.st = {}; cb.noGold = nil; return end
+  if not st or st.city_buff ~= true then cb.st = {}; cb.noGold = nil; return end
+  if not gameReady() then return end
+
+  local sRemain = cityBuffRemain(cb.SHIELD_TYPE)
+  local rRemain = cityBuffRemain(cb.ROBBERY_TYPE)
+
+  local function tickOne(key, kind, on, items, remain, margin)
+    local s = cb.st[kind] or {}
+    cb.st[kind] = s
+    if not on then return end
+
+    local extra = {}
+    if kind == 'shield' then extra.shield_remain = remain
+    else extra.robbery_remain = remain end
+
+    -- покупка за золото: ждём появления предмета в рюкзаке
+    if s.buy then
+      if Time.time - s.buyAt > 20 then
+        s.buy = nil
+        s.errAt = Time.time
+        if cb.noGold then
+          log('CITYBUFF: ' .. kind .. ' — недостаточно золота')
+          saveStatus(key, false, T('status.city_buff.no_gold'), 'error', { no_gold = 1 })
+        else
+          log('CITYBUFF: ' .. kind .. ' — покупка не подтвердилась')
+          saveStatus(key, false, T('status.city_buff.buy_fail'), 'error')
+        end
+        return
+      end
+      if cityBuffItemNum(s.buy) > 0 then
+        if cityBuffUse(s.buy) then
+          s.pending = true; s.pendingAt = Time.time
+        end
+        s.buy = nil
+      end
+      saveStatus(key, true, T('status.city_buff.buying'), 'running')
+      return
+    end
+
+    -- ждём подтверждения активации
+    if s.pending then
+      local okNow
+      if margin > 0 then okNow = remain > margin else okNow = remain > 0 end
+      if okNow then
+        log('CITYBUFF: ' .. kind .. ' активирован (осталось ' .. tostring(remain) .. ')')
+        s.pending = nil
+        cb.noGold = nil
+      elseif Time.time - s.pendingAt > 20 then
+        s.pending = nil
+        s.errAt = Time.time
+        log('CITYBUFF: ' .. kind .. ' не подтвердился')
+        saveStatus(key, false, T('status.city_buff.err'), 'error')
+        return
+      else
+        saveStatus(key, true, T('status.city_buff.activating'), 'running')
+        return
+      end
+    end
+
+    -- нужно активировать?
+    local need
+    if margin > 0 then need = remain <= margin else need = remain <= 0 end
+    if not need then
+      if remain > 0 then
+        saveStatus(key, true, T('status.city_buff.active', fmtDur(remain)), 'success', extra)
+      else
+        saveStatus(key, true, T('status.city_buff.none'), 'success', extra)
+      end
+      return
+    end
+
+    -- берём предмет из рюкзака
+    local item = cityBuffPick(items, true)
+    if item then
+      if cityBuffUse(item) then
+        s.pending = true; s.pendingAt = Time.time
+        log('CITYBUFF: ' .. kind .. ' use item=' .. tostring(item) .. ' remain=' .. tostring(remain))
+        saveStatus(key, true, T('status.city_buff.activating'), 'running')
+      else
+        saveStatus(key, false, T('status.city_buff.err'), 'error')
+      end
+      return
+    end
+
+    -- предметов нет
+    if kind ~= 'shield' then
+      saveStatus(key, false, T('status.city_buff.no_item'), 'error')
+      return
+    end
+    if cb.noGold then
+      -- уже знаем, что золота нет — не долбим покупкой
+      saveStatus(key, false, T('status.city_buff.no_gold'), 'error', { no_gold = 1 })
+      return
+    end
+    if Time.time - (s.errAt or 0) < 60 then
+      saveStatus(key, false, T('status.city_buff.no_item'), 'error')
+      return
+    end
+    local buyItem = cityBuffPick(items, false)
+    if cityBuffBuyItem(buyItem) then
+      s.buy = buyItem; s.buyAt = Time.time
+      log('CITYBUFF: ' .. kind .. ' buy item=' .. tostring(buyItem))
+      saveStatus(key, true, T('status.city_buff.buying'), 'running')
+    else
+      saveStatus(key, false, T('status.city_buff.err'), 'error')
+    end
+  end
+
+  tickOne('city_buff_shield', 'shield', st.city_buff_shield == true,
+          cb.SHIELD_ITEMS, sRemain, cb.MARGIN)
+  tickOne('city_buff_robbery', 'robbery', st.city_buff_robbery == true,
+          cb.ROBBERY_ITEMS, rRemain, 0)
+end
+
+
+
+-- ===== ПРОИЗВОДСТВО САМОЦВЕТОВ (Ломбард / Workshop) =====
+-- настройки: gems_name = 'random' или para1 названия (1..12); gems_color = grey|green|blue
+GEMS = GEMS or {}
+GEMS.name = GEMS.name or 'random'
+GEMS.grade = GEMS.grade or 'grey'
+GEMS.pendingAt = GEMS.pendingAt or 0
+GEMS.loadAt = GEMS.loadAt or 0
+GEMS.lastCnt = GEMS.lastCnt or -1
+GEMS.tries = GEMS.tries or 0
+
+function gemsModel()
+  local m = nil
+  pcall(function() m = xyd.ModelManager.get():loadModel(xyd.ModelType.WORKSHOP) end)
+  return m
+end
+
+function gemsGradeColor(grade)
+  if grade == 'green' then return 1 end
+  if grade == 'blue' then return 2 end
+  return 0   -- 'grey' (серые)
+end
+
+-- выбираем предмет: грейд = цвет (0 серый / 1 зелёный / 2 синий),
+-- имя = para1 (1..12) либо 'random'
+function gemsPickItem(name, grade)
+  local wantColor = gemsGradeColor(grade)
+  local ids = {}
+  local ok = pcall(function()
+    local all = xyd.tables.item:getItemsByTypes(xyd.ItemType.MATERIAL) or {}
+    for _, id in ipairs(all) do
+      local c, p1 = -1, 0
+      pcall(function() c = tonumber(xyd.tables.item:getColor(id)) or -1 end)
+      pcall(function() p1 = tonumber(xyd.tables.item:getPara1(id)) or 0 end)
+      if c == wantColor then
+        if name == 'random' then
+          table.insert(ids, id)
+        elseif tostring(p1) == tostring(name) then
+          table.insert(ids, id)
+        end
+      end
+    end
+  end)
+  if not ok or #ids == 0 then return nil end
+  return ids[math.random(1, #ids)]
+end
+
+function doGemsTick(st)
+  local g = GEMS
+  if not botFlagExists() then g.pendingAt = 0; g.tries = 0; return end
+  if not st or st.gems ~= true then g.pendingAt = 0; g.tries = 0; return end
+  if not gameReady() then return end
+
+  if st.gems_color and st.gems_color ~= '' then g.grade = tostring(st.gems_color) end
+  if st.gems_name and st.gems_name ~= '' then g.name = tostring(st.gems_name) end
+
+  local m = gemsModel()
+  if not m then
+    saveStatus('gems', false, T('status.gems.no_model'), 'error')
+    return
+  end
+
+  local loaded = false
+  pcall(function() loaded = (m:isInfoLoaded() == true) end)
+  if not loaded then
+    if Time.time - (g.loadAt or 0) > 3 then
+      g.loadAt = Time.time
+      pcall(function()
+        local msg = nil
+        if messages_pb.get_workshop_info_req then
+          msg = messages_pb.get_workshop_info_req()
+        end
+        if msg then
+          xyd.Backend.get():request(xyd.mid.GET_WORKSHOP_INFO, msg)
+        end
+      end)
+      log('GEMS: request info')
+    end
+    saveStatus('gems', true, T('status.gems.loading'), 'running')
+    return
+  end
+
+  if g.pendingAt and g.pendingAt > 0 then
+    if Time.time - g.pendingAt < 1.5 then
+      saveStatus('gems', true, T('status.gems.wait'), 'running')
+      return
+    end
+    g.pendingAt = 0
+  end
+
+  local ordered, real, maxPos = {}, {}, 0
+  pcall(function() ordered = m:getOrderedItems() or {} end)
+  pcall(function() real = m:getRealOrderedItems() or {} end)
+  pcall(function()
+    maxPos = tonumber(m:getCanUseMaxPosition()) or tonumber(m:getMaxPosition()) or 0
+  end)
+
+  -- 1) забрать готовые (в очереди есть завершённые предметы)
+  if #real < #ordered then
+    local ok, err = pcall(function()
+      local msg = messages_pb.speedup_produce_material_req()
+      xyd.Backend.get():request(xyd.mid.GET_FINISHED_MATERIALS, msg)
+    end)
+    if ok then g.pendingAt = Time.time else log('GEMS: collect err ' .. tostring(err)) end
+    log('GEMS: collect finished=' .. tostring(#ordered - #real))
+    saveStatus('gems', true, T('status.gems.collect'), 'running')
+    return
+  end
+
+  -- 2) заполнить свободные слоты
+  if #ordered < maxPos then
+    if #ordered == g.lastCnt then
+      g.tries = (g.tries or 0) + 1
+    else
+      g.tries = 0
+      g.lastCnt = #ordered
+    end
+    if g.tries >= 4 then
+      log('GEMS: no progress, stop')
+      saveStatus('gems', false, T('status.gems.err'), 'error')
+      return
+    end
+    local item = gemsPickItem(g.name, g.grade)
+    if not item then
+      log('GEMS: no item name=' .. tostring(g.name) .. ' grade=' .. tostring(g.grade))
+      saveStatus('gems', false, T('status.gems.no_item'), 'error')
+      return
+    end
+    local ok, err = pcall(function()
+      local msg = messages_pb.add_material_req()
+      msg.item_id = item
+      xyd.Backend.get():request(xyd.mid.ADD_MATERIAL, msg)
+    end)
+    if ok then g.pendingAt = Time.time else log('GEMS: add err ' .. tostring(err)) end
+    log('GEMS: add item=' .. tostring(item) .. ' name=' .. tostring(g.name)
+        .. ' grade=' .. tostring(g.grade) .. ' (' .. tostring(#ordered) .. '/' .. tostring(maxPos) .. ')')
+    saveStatus('gems', true, T('status.gems.fill', #ordered, maxPos), 'running')
+    return
+  end
+
+  -- 3) очередь заполнена — готово
+  g.tries = 0
+  g.lastCnt = #ordered
+  saveStatus('gems', true, T('status.gems.full', #ordered, maxPos), 'success')
+end
+
+
+
+-- ===== АКТИВНЫЕ НАВЫКИ ЛИДЕРА (Безумный грабёж 622100, Богатый урожай 610700, Энергичность 622300) =====
+ACTS = ACTS or {}
+ACTS.sentAt = ACTS.sentAt or 0
+ACTS.used = ACTS.used or {}
+ACTS.errAt = ACTS.errAt or 0
+ACTS.reqAt = ACTS.reqAt or 0
+
+function actsModel()
+  local m = nil
+  pcall(function() m = xyd.ModelManager.get():loadModel(xyd.ModelType.LORDSKILL) end)
+  return m
+end
+
+function actsSkillName(id)
+  local nm = ""
+  pcall(function() nm = __(tostring(id)) end)
+  if type(nm) ~= 'string' or nm == '' or nm == tostring(id) then nm = tostring(id) end
+  return nm
+end
+
+function actsList(st)
+  local ids = {}
+  local s = tostring(st.active_skills_list or '')
+  for v in string.gmatch(s, '(%d+)') do table.insert(ids, tonumber(v)) end
+  return ids
+end
+
+function doActiveSkillsTick(st)
+  local a = ACTS
+  if not botFlagExists() then a.sentAt = 0; a.used = {}; a.errAt = 0; a.reqAt = 0; return end
+  if not st or st.active_skills ~= true then a.sentAt = 0; a.used = {}; a.errAt = 0; a.reqAt = 0; return end
+  if not gameReady() then return end
+
+  local m = actsModel()
+  if not m then
+    saveStatus('active_skills', false, T('status.active_skills.no_model'), 'error')
+    return
+  end
+
+  local ids = actsList(st)
+  if #ids == 0 then
+    saveStatus('active_skills', false, T('status.active_skills.none'), 'error')
+    return
+  end
+
+  -- один раз за визит: таланты (выученные навыки) + инфо активных навыков (КД)
+  if (a.reqAt or 0) == 0 then
+    pcall(function()
+      xyd.Backend.get():request(xyd.mid.GET_TALENT_INFO, messages_pb.get_talent_info_req())
+      xyd.Backend.get():request(xyd.mid.GET_SKILL_INFO, messages_pb.get_skill_info_req())
+    end)
+    a.reqAt = Time.time
+    log('ACTSK: request info')
+    saveStatus('active_skills', true, T('status.active_skills.loading'), 'running')
+    return
+  end
+  if Time.time - a.reqAt < 2 then
+    saveStatus('active_skills', true, T('status.active_skills.loading'), 'running')
+    return
+  end
+
+  -- ждём ответа на USE_SKILL
+  if a.sentAt > 0 then
+    if Time.time - a.sentAt < 1.5 then
+      saveStatus('active_skills', true, T('status.active_skills.wait'), 'running')
+      return
+    end
+    a.sentAt = 0
+  end
+
+  local now = tonumber(xyd.getServerTime()) or 0
+  local learned = {}
+  pcall(function()
+    for _, v in ipairs(m:getAllActiveSkillIDs() or {}) do learned[tonumber(v)] = true end
+  end)
+
+  do
+    local lst = {}
+    for k, _ in pairs(learned) do table.insert(lst, tostring(k)) end
+    log('ACTSK: learned={' .. table.concat(lst, ',') .. '} now=' .. tostring(now))
+  end
+
+  local readyId = nil
+  for _, id in ipairs(ids) do
+    if learned[id] and not a.used[id] then
+      local info = nil
+      pcall(function() info = m:getActiveSkillInfoByID(id) end)
+      local cd = 0
+      if info then pcall(function() cd = tonumber(info:getCdTime()) or 0 end) end
+      local okUse = (cd <= now)
+      log('ACTSK: id=' .. tostring(id) .. ' learned=' .. tostring(learned[id] == true)
+          .. ' cd=' .. tostring(cd) .. ' now=' .. tostring(now))
+      -- «Энергичность» не используем, если энергия уже на максимуме (как в игре)
+      if okUse and id == 622300 then
+        pcall(function()
+          local pm = playerModel()
+          local maxE = tonumber(xyd.tables.misc:getMaxTili()) or 0
+          if maxE > 0 and tonumber(pm:getTili()) >= maxE then okUse = false end
+        end)
+      end
+      if okUse and (Time.time - a.errAt > 60) then
+        readyId = id
+        break
+      end
+    end
+  end
+
+  if not readyId then
+    local usedNames = {}
+    for id, _ in pairs(a.used) do table.insert(usedNames, actsSkillName(id)) end
+    local txt = T('status.active_skills.cd')
+    if #usedNames > 0 then
+      txt = T('status.active_skills.done', table.concat(usedNames, ', '))
+    end
+    saveStatus('active_skills', true, txt, 'success')
+    return
+  end
+
+  local ok, err = pcall(function()
+    local msg = messages_pb.use_skill_req()
+    msg.skill_id = readyId
+    msg.is_season_talent = false
+    xyd.Backend.get():request(xyd.mid.USE_SKILL, msg)
+  end)
+  if ok then
+    a.sentAt = Time.time
+    a.used[readyId] = true
+    log('ACTSK: use ' .. tostring(readyId) .. ' (' .. actsSkillName(readyId) .. ')')
+    saveStatus('active_skills', true, T('status.active_skills.use', actsSkillName(readyId)), 'running')
+  else
+    a.errAt = Time.time
+    log('ACTSK: use err ' .. tostring(err))
+    saveStatus('active_skills', false, T('status.active_skills.err'), 'error')
+  end
+end
+
+
 local function update()
 
   -- приём команд по UDP (не блокирует)
@@ -6144,6 +6720,32 @@ local function update()
       if not okD then log("dumpTables error: " .. tostring(errD)) end
     end
   end
+  do
+    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/dump_gems"
+    local cf = io.open(cmdPath, "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove(cmdPath) end)
+      log("CMD dump_gems")
+      pcall(function()
+        local itemConf = xyd.tables.item
+        local ids = itemConf:getItemsByTypes(xyd.ItemType.MATERIAL) or {}
+        local parts = {}
+        for _, id in ipairs(ids) do
+          local nm, color, para1 = "", 0, 0
+          pcall(function() nm = __(itemConf:getName(id)) end)
+          pcall(function() color = tonumber(itemConf:getColor(id)) or 0 end)
+          pcall(function() para1 = tonumber(itemConf:getPara1(id)) or 0 end)
+          nm = tostring(nm or ""):gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', ' ')
+          table.insert(parts, string.format('{"id":%d,"para1":%s,"color":%d,"name":"%s"}',
+            id, tostring(para1), color, nm))
+        end
+        local f = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/gems_list.json", "wb")
+        if f then f:write("[" .. table.concat(parts, ",") .. "]"); f:close() end
+        log("GEMS DUMP: " .. tostring(#parts))
+      end)
+    end
+  end
 
 
   -- команда: сбор на ферму 6 уровня
@@ -6386,6 +6988,15 @@ local function update()
         -- усиления производства
         local okB, errB = pcall(doBuffsTick, st)
         if not okB then log('BUFFS ERR: ' .. tostring(errB)) end
+        -- бонус базы: щит и скорость грабежа
+        local okCB, errCB = pcall(doCityBuffTick, st)
+        if not okCB then log('CITYBUFF ERR: ' .. tostring(errCB)) end
+        -- производство самоцветов
+        local okG, errG = pcall(doGemsTick, st)
+        if not okG then log('GEMS ERR: ' .. tostring(errG)) end
+        -- активные навыки Лидера
+        local okAS, errAS = pcall(doActiveSkillsTick, st)
+        if not okAS then log('ACTSK ERR: ' .. tostring(errAS)) end
         -- VIP
         local okV, errV = pcall(doVipTick, st)
         if not okV then log('VIP ERR: ' .. tostring(errV)) end
