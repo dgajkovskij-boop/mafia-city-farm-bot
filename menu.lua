@@ -3782,14 +3782,27 @@ local function doCriminalTick(st)
   -- все функции работают только при включённом боте (файл bot_on)
   if not botFlagExists() then
     criminalDone = false
+    criminalStartedAt = nil
     return
   end
   if not st or st.criminal ~= true then
     criminalDone = false    -- ????? ??? ?????????? ???????
+    criminalStartedAt = nil
     return
   end
-  if criminalDone then return end
+  if criminalDone then criminalStartedAt = nil; return end
   if not gameReady() then return end
+  -- лимит времени за заход: не упираться в 10-минутный таймаут бота
+  if criminalCycle and criminalStartedAt and (Time.time - criminalStartedAt) > 360 then
+    saveStatus('criminal', true,
+      string.format('выполнено: отправлено %d (лимит времени)', criminalSentCount), 'success')
+    log('CRIMINAL: done by time sent=' .. tostring(criminalSentCount))
+    criminalSentCount = 0
+    criminalDone = true
+    criminalCycle = false
+    criminalStartedAt = nil
+    return
+  end
   if not vipActive() then
     saveStatus('criminal', false, T('status.criminal.vip'), 'error')
     criminalCycle = false
@@ -4001,6 +4014,7 @@ local function doCriminalTick(st)
   attackTargetID = mid
   if not criminalCycle then
     criminalSentCount = 0
+    criminalStartedAt = Time.time
   end
   -- сброс флагов ручных кнопок: цикл работает по настройкам морды
   attackUseFormation = false
