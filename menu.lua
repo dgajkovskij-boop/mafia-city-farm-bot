@@ -846,6 +846,11 @@ local function onFindMonster(event)
   if findPending then
     local p = event and event.params
     if findPending.kind == 'gather' then
+      if miningBlocked then
+        findPending = nil
+        log('GATHER: late find result ignored (mining blocked)')
+        return
+      end
       local has = p and p.has_result
       local x, y = nil, nil
       pcall(function() x = p.x end)
@@ -3216,6 +3221,11 @@ local function onSinglePoint(event)
   -- сбор: подбор состава как в игре (без окна)
   if gatherAwaitPoint then
     pcall(function()
+      if miningBlocked then
+        gatherAwaitPoint = nil
+        log('GATHER: late point ignored (mining blocked)')
+        return
+      end
       local pr = event and event.params
       local pt = pr and pr.points and pr.points[1] or pr
       if not pt then return end
