@@ -6528,6 +6528,22 @@ function tryHookAlertWindow()
           START_ERR_CODE = code
           saveStatus('login', false, 'ошибка входа (e:' .. code .. ')', 'error', { err_code = 'e:' .. code })
           log('START ERROR: e:' .. code .. ' | ' .. tostring(text))
+        else
+          -- окно «Таймаут входа» (LOGIN_TIME_OUT) — без кода e:NNN
+          local joined = ''
+          for i = 1, #_args do
+            if type(_args[i]) == 'string' then joined = joined .. ' ' .. _args[i] end
+          end
+          local has_to = joined:find('Таймаут входа', 1, true)
+                     or joined:find('таймаут входа', 1, true)
+                     or joined:find('время входа', 1, true)
+                     or joined:find('Login Timeout', 1, true)
+                     or joined:find('login timeout', 1, true)
+          if has_to then
+            START_ERR_CODE = 'login_timeout'
+            saveStatus('login', false, 'таймаут входа (login timeout)', 'error', { err_code = 'login_timeout' })
+            log('START ERROR: login_timeout | ' .. joined)
+          end
         end
       end)
       return orig(self, ...)
