@@ -5,10 +5,10 @@
     "sha256": "c57db6768536a75b6b67e055d532971f5a0a61660905cc328c71b13b2732c16b"
   },
   "mod": {
-    "version": "2026-12-17-1",
+    "version": "2026-12-17-2",
     "menu_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
     "main_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
-    "sha256_menu": "d4990525f51ef784b9ec48504fe2545bf62cbaf1192538944d4771d11a88f408",
+    "sha256_menu": "a5ba611109347df9b96cf1b2b0438d7b2829008a5e907306caa74248b31bf87b",
     "sha256_main": "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
   },
   "agent": {
