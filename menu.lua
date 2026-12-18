@@ -6616,16 +6616,19 @@ function tryHookAlertWindow()
 
     if not xyd.__modalertall then
       xyd.__modalertall = true
-      pcall(function()
+      local okW, errW = pcall(function()
+        local wrapSeen = setmetatable({}, {__mode = 'k'})
         local function wrapAll(obj, tag)
           if type(obj) ~= 'table' then return end
           local names = {}
           for k, v in pairs(obj) do
             if type(k) == 'string' and type(v) == 'function' then names[#names+1] = k end
           end
+          local seen = wrapSeen[obj]
+          if not seen then seen = {}; wrapSeen[obj] = seen end
           for _, k in ipairs(names) do
-            if not obj['__modw_' .. k] then
-              obj['__modw_' .. k] = true
+            if not seen[k] then
+              seen[k] = true
               local orig = obj[k]
               obj[k] = function(self, ...)
                 local _a = { ... }
@@ -6653,6 +6656,7 @@ function tryHookAlertWindow()
         if type(inst) == 'table' then wrapAll(inst, 'msg') end
         log('ALERTCALL wrapped')
       end)
+      if not okW then log('ALERTCALL ERR: ' .. tostring(errW)) end
     end
   end)
 end
