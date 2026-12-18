@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -117,6 +117,7 @@ local findPending = nil
 local sendCriminalMarch
 local gatherNextAt = nil
 local miningSentCount = 0
+MINING_SENT = MINING_SENT or {}
 local miningPrevOn = nil
 
 -- сколько свободных линий марша
@@ -141,9 +142,13 @@ local function stopMining(reason, isError)
   if isError then
     saveStatus('mining', false, reason, 'error')
   elseif miningSentCount > 0 then
-    saveStatus('mining', true,
-      string.format('выполнено: отправлено %d · причина остановки: %s', miningSentCount, reason),
-      'success')
+    local lines = { 'выполнено: отправлено ' .. tostring(miningSentCount) }
+    for _, p in ipairs(MINING_SENT) do
+      table.insert(lines, '  ' .. tostring(p.name) .. ' ур.' .. tostring(p.level)
+        .. ' (' .. tostring(p.x) .. ', ' .. tostring(p.y) .. ')')
+    end
+    if reason and #reason > 0 then table.insert(lines, 'причина остановки: ' .. reason) end
+    saveStatus('mining', true, table.concat(lines, '\n'), 'success')
   else
     saveStatus('mining', true, 'выполнено: ' .. reason, 'success')
   end
@@ -739,7 +744,7 @@ local function doCollect(tag)
       if #civiIds > 0 then table.insert(parts2, 'Civi ' .. tostring(#civiIds)) end
       if #legacyIds > 0 then table.insert(parts2, 'Legacy ' .. tostring(#legacyIds)) end
       if coinCount > 0 then table.insert(parts2, 'монеты ' .. tostring(coinCount)) end
-      RES_TEXT = T('status.collect.done', tostring(total), table.concat(parts2, ', '))
+      RES_TEXT = T('status.collect.done', tostring(total))
       saveStatus('resources', true, RES_TEXT, 'success')
   end)
   if not ok then log('collect error: ' .. tostring(err)) end
@@ -1213,7 +1218,7 @@ local function sendDefaultAttack(x, y, monsterID)
     pcall(function() tili = playerModel():getTili() end)
     pcall(function() need = xyd.tables.monster:getUsedPower(monsterID or 0) end)
     if need and need > 0 and tili < need then
-      saveStatus('criminal', false, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'error')
+      saveStatus('criminal', true, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'success')
       log('ATK-DEF: low energy ' .. tostring(tili) .. '/' .. tostring(need))
       return
     end
@@ -1262,7 +1267,7 @@ local function sendFormationAttack(x, y, monsterID, fid)
     pcall(function() tili = playerModel():getTili() end)
     pcall(function() need = xyd.tables.monster:getUsedPower(monsterID or 0) end)
     if need and need > 0 and tili < need then
-      saveStatus('criminal', false, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'error')
+      saveStatus('criminal', true, T('status.criminal.no_energy', tostring(tili), tostring(need)), 'success')
       log('ATK-F1: low energy ' .. tostring(tili) .. '/' .. tostring(need))
       return
     end
@@ -3846,13 +3851,13 @@ local function doCriminalTick(st)
         log('CRIMINAL: wait attack return ' .. tostring(math.floor(atkMax)) .. 's')
         return
       end
-      saveStatus('criminal', false,
+      saveStatus('criminal', true,
         'линии заняты ' .. linesTxt .. ' · атаки вернутся через ' .. fmtTime(atkMax)
-        .. ' (> 3 мин) · пропуск', 'error')
+        .. ' (> 3 мин) · пропуск', 'success')
       log('CRIMINAL: stop, attack return ' .. tostring(math.floor(atkMax)) .. 's (>3m)')
     else
-      saveStatus('criminal', false,
-        'все линии на ресурсах ' .. linesTxt .. ' · ждать долго · пропуск', 'error')
+      saveStatus('criminal', true,
+        'все линии на ресурсах ' .. linesTxt .. ' · ждать долго · пропуск', 'success')
       log('CRIMINAL: stop, all lines busy with resource marches')
     end
     criminalSentCount = 0
@@ -3970,8 +3975,8 @@ local function doCriminalTick(st)
 
   local remain = criminalRemain()   -- только марши на криминал (TO_MONSTER)
   if remain > 180 then
-    saveStatus('criminal', false,
-      'возврат ' .. fmtTime(remain) .. ' (> 3 мин)', 'error')
+    saveStatus('criminal', true,
+      'возврат ' .. fmtTime(remain) .. ' (> 3 мин)', 'success')
     log('CRIMINAL: stop, march return ' .. tostring(math.floor(remain)) .. 's')
     criminalSentCount = 0
     criminalDone = true
@@ -4425,7 +4430,7 @@ STR = {
     ['status.mining.no_point']    = 'нет точки: %s %s уровня',
     ['status.mining.vip']         = 'VIP не активен — поиск невозможен',
     ['status.mining.searching']   = 'поиск: %s ур.%s…',
-    ['status.collect.done']       = 'собрано: %s зданий (%s)',
+    ['status.collect.done']       = 'собрано: %s зданий',
     ['status.collect.nothing']    = 'нечего собирать',
     ['status.train.collected']    = 'собрано %d %s',
     ['status.train.busy']         = 'занято %d · окончание через %s',
@@ -4514,6 +4519,7 @@ STR = {
     ['status.active_skills.use']       = 'навыки: использую %s',
     ['status.active_skills.done']      = 'навыки: использованы (%s)',
     ['status.active_skills.cd']        = 'навыки: на перезарядке',
+    ['status.active_skills.cd_list']   = 'на перезарядке: %s',
     ['status.active_skills.err']       = 'навыки: ошибка',
     ['status.gems.loading']           = 'самоцветы: загружаю…',
     ['status.gems.wait']              = 'самоцветы: жду ответа…',
@@ -4533,6 +4539,22 @@ STR = {
     ['status.city_buff.robbery_none'] = 'скорость грабежа: нет',
     ['status.city_buff.no_item']      = 'бонус базы: нет предмета',
     ['status.city_buff.err']          = 'бонус базы: ошибка активации',
+    ['status.city_buff.shield.active'] = 'щит: есть (%s)',
+    ['status.city_buff.shield.none'] = 'щит: нет',
+    ['status.city_buff.shield.activating'] = 'щит: активирую…',
+    ['status.city_buff.shield.buying'] = 'щит: покупаю за золото…',
+    ['status.city_buff.shield.no_gold'] = 'щит: недостаточно золота',
+    ['status.city_buff.shield.buy_fail'] = 'щит: не удалось купить за золото',
+    ['status.city_buff.shield.err'] = 'щит: ошибка активации',
+    ['status.city_buff.shield.no_item'] = 'щит: нет предмета',
+    ['status.city_buff.robbery.active'] = 'скорость грабежа: есть (%s)',
+    ['status.city_buff.robbery.none'] = 'скорость грабежа: нет',
+    ['status.city_buff.robbery.activating'] = 'скорость грабежа: активирую…',
+    ['status.city_buff.robbery.buying'] = 'скорость грабежа: покупаю за золото…',
+    ['status.city_buff.robbery.no_gold'] = 'скорость грабежа: недостаточно золота',
+    ['status.city_buff.robbery.buy_fail'] = 'скорость грабежа: не удалось купить за золото',
+    ['status.city_buff.robbery.err'] = 'скорость грабежа: ошибка активации',
+    ['status.city_buff.robbery.no_item'] = 'скорость грабежа: нет предмета',
     ['status.plantation.buy_list']     = 'куплено: %s · очков осталось %d',
     ['status.plantation.plant']    = 'посажено: %d',
     ['status.plantation.no_seeds'] = 'нет семян',
@@ -4592,7 +4614,7 @@ STR = {
     ['status.mining.no_point']    = 'no point: %s lvl %s',
     ['status.mining.vip']         = 'VIP is not active — search unavailable',
     ['status.mining.searching']   = 'searching: %s lvl %s…',
-    ['status.collect.done']       = 'collected: %s buildings (%s)',
+    ['status.collect.done']       = 'collected: %s buildings',
     ['status.collect.nothing']    = 'nothing to collect',
     ['status.train.collected']    = 'collected %d %s',
     ['status.train.busy']         = 'busy %d · finishes in %s',
@@ -4683,6 +4705,7 @@ STR = {
     ['status.active_skills.use']       = 'skills: using %s',
     ['status.active_skills.done']      = 'skills: used (%s)',
     ['status.active_skills.cd']        = 'skills: on cooldown',
+    ['status.active_skills.cd_list']   = 'on cooldown: %s',
     ['status.active_skills.err']       = 'skills: error',
     ['status.gems.loading']           = 'gems: loading...',
     ['status.gems.wait']              = 'gems: waiting...',
@@ -4702,6 +4725,22 @@ STR = {
     ['status.city_buff.robbery_none'] = 'plunder speed: off',
     ['status.city_buff.no_item']      = 'base bonus: no item',
     ['status.city_buff.err']          = 'base bonus: activation error',
+    ['status.city_buff.shield.active'] = 'shield: active (%s)',
+    ['status.city_buff.shield.none'] = 'shield: off',
+    ['status.city_buff.shield.activating'] = 'shield: activating…',
+    ['status.city_buff.shield.buying'] = 'shield: buying for gold…',
+    ['status.city_buff.shield.no_gold'] = 'shield: not enough gold',
+    ['status.city_buff.shield.buy_fail'] = 'shield: could not buy for gold',
+    ['status.city_buff.shield.err'] = 'shield: activation error',
+    ['status.city_buff.shield.no_item'] = 'shield: no item',
+    ['status.city_buff.robbery.active'] = 'plunder speed: active (%s)',
+    ['status.city_buff.robbery.none'] = 'plunder speed: off',
+    ['status.city_buff.robbery.activating'] = 'plunder speed: activating…',
+    ['status.city_buff.robbery.buying'] = 'plunder speed: buying for gold…',
+    ['status.city_buff.robbery.no_gold'] = 'plunder speed: not enough gold',
+    ['status.city_buff.robbery.buy_fail'] = 'plunder speed: could not buy for gold',
+    ['status.city_buff.robbery.err'] = 'plunder speed: activation error',
+    ['status.city_buff.robbery.no_item'] = 'plunder speed: no item',
     ['status.plantation.no_seeds'] = 'no seeds',
     ['status.plantation.err_seeds'] = 'error: no seeds',
     ['status.plantation.done']     = 'all done',
@@ -6084,6 +6123,7 @@ function doCityBuffTick(st)
   local rRemain = cityBuffRemain(cb.ROBBERY_TYPE)
 
   local function tickOne(key, kind, on, items, remain, margin)
+    local pfx = 'status.city_buff.' .. ((kind == 'shield') and 'shield.' or 'robbery.')
     local s = cb.st[kind] or {}
     cb.st[kind] = s
     if not on then return end
@@ -6099,10 +6139,10 @@ function doCityBuffTick(st)
         s.errAt = Time.time
         if cb.noGold then
           log('CITYBUFF: ' .. kind .. ' — недостаточно золота')
-          saveStatus(key, false, T('status.city_buff.no_gold'), 'error', { no_gold = 1 })
+          saveStatus(key, false, T(pfx .. 'no_gold'), 'error', { no_gold = 1 })
         else
           log('CITYBUFF: ' .. kind .. ' — покупка не подтвердилась')
-          saveStatus(key, false, T('status.city_buff.buy_fail'), 'error')
+          saveStatus(key, false, T(pfx .. 'buy_fail'), 'error')
         end
         return
       end
@@ -6112,7 +6152,7 @@ function doCityBuffTick(st)
         end
         s.buy = nil
       end
-      saveStatus(key, true, T('status.city_buff.buying'), 'running')
+      saveStatus(key, true, T(pfx .. 'buying'), 'running')
       return
     end
 
@@ -6128,10 +6168,10 @@ function doCityBuffTick(st)
         s.pending = nil
         s.errAt = Time.time
         log('CITYBUFF: ' .. kind .. ' не подтвердился')
-        saveStatus(key, false, T('status.city_buff.err'), 'error')
+        saveStatus(key, false, T(pfx .. 'err'), 'error')
         return
       else
-        saveStatus(key, true, T('status.city_buff.activating'), 'running')
+        saveStatus(key, true, T(pfx .. 'activating'), 'running')
         return
       end
     end
@@ -6141,9 +6181,9 @@ function doCityBuffTick(st)
     if margin > 0 then need = remain <= margin else need = remain <= 0 end
     if not need then
       if remain > 0 then
-        saveStatus(key, true, T('status.city_buff.active', fmtDur(remain)), 'success', extra)
+        saveStatus(key, true, T(pfx .. 'active', fmtDur(remain)), 'success', extra)
       else
-        saveStatus(key, true, T('status.city_buff.none'), 'success', extra)
+        saveStatus(key, true, T(pfx .. 'none'), 'success', extra)
       end
       return
     end
@@ -6154,34 +6194,34 @@ function doCityBuffTick(st)
       if cityBuffUse(item) then
         s.pending = true; s.pendingAt = Time.time
         log('CITYBUFF: ' .. kind .. ' use item=' .. tostring(item) .. ' remain=' .. tostring(remain))
-        saveStatus(key, true, T('status.city_buff.activating'), 'running')
+        saveStatus(key, true, T(pfx .. 'activating'), 'running')
       else
-        saveStatus(key, false, T('status.city_buff.err'), 'error')
+        saveStatus(key, false, T(pfx .. 'err'), 'error')
       end
       return
     end
 
     -- предметов нет
     if kind ~= 'shield' then
-      saveStatus(key, false, T('status.city_buff.no_item'), 'error')
+      saveStatus(key, false, T(pfx .. 'no_item'), 'error')
       return
     end
     if cb.noGold then
       -- уже знаем, что золота нет — не долбим покупкой
-      saveStatus(key, false, T('status.city_buff.no_gold'), 'error', { no_gold = 1 })
+      saveStatus(key, false, T(pfx .. 'no_gold'), 'error', { no_gold = 1 })
       return
     end
     if Time.time - (s.errAt or 0) < 60 then
-      saveStatus(key, false, T('status.city_buff.no_item'), 'error')
+      saveStatus(key, false, T(pfx .. 'no_item'), 'error')
       return
     end
     local buyItem = cityBuffPick(items, false)
     if cityBuffBuyItem(buyItem) then
       s.buy = buyItem; s.buyAt = Time.time
       log('CITYBUFF: ' .. kind .. ' buy item=' .. tostring(buyItem))
-      saveStatus(key, true, T('status.city_buff.buying'), 'running')
+      saveStatus(key, true, T(pfx .. 'buying'), 'running')
     else
-      saveStatus(key, false, T('status.city_buff.err'), 'error')
+      saveStatus(key, false, T(pfx .. 'err'), 'error')
     end
   end
 
@@ -6450,9 +6490,26 @@ function doActiveSkillsTick(st)
   if not readyId then
     local usedNames = {}
     for id, _ in pairs(a.used) do table.insert(usedNames, actsSkillName(id)) end
-    local txt = T('status.active_skills.cd')
+    local cdNames = {}
+    for _, id in ipairs(ids) do
+      if learned[id] then
+        local info = nil
+        pcall(function() info = m:getActiveSkillInfoByID(id) end)
+        local cd = 0
+        if info then pcall(function() cd = tonumber(info:getCdTime()) or 0 end) end
+        if cd > now then table.insert(cdNames, actsSkillName(id)) end
+      end
+    end
+    local txt
     if #usedNames > 0 then
       txt = T('status.active_skills.done', table.concat(usedNames, ', '))
+      if #cdNames > 0 then
+        txt = txt .. ' · ' .. T('status.active_skills.cd_list', table.concat(cdNames, ', '))
+      end
+    elseif #cdNames > 0 then
+      txt = T('status.active_skills.cd') .. ': ' .. table.concat(cdNames, ', ')
+    else
+      txt = T('status.active_skills.cd')
     end
     saveStatus('active_skills', true, txt, 'success')
     return
@@ -6495,8 +6552,12 @@ local function update()
       VIP_SENT_AT = Time.time
       local _nk = 0
       for _ in pairs(TCP_LAST) do _nk = _nk + 1 end
-      log('TCP BEAT: keys=' .. tostring(_nk) .. ' ready=' .. tostring(gameReady())
+      local _rdy = gameReady()
+      log('TCP BEAT: keys=' .. tostring(_nk) .. ' ready=' .. tostring(_rdy)
         .. ' vipDone=' .. tostring(vipDone) .. ' buffsDone=' .. tostring(buffsDone))
+      pcall(function()
+        saveStatus('ready', _rdy, _rdy and 'игра готова' or 'игра загружается', _rdy and 'success' or 'running')
+      end)
       local items = {}
       for key, v in pairs(TCP_LAST) do
         local txt = v.text or ""
@@ -6934,8 +6995,8 @@ local function update()
           'нет свободных линий · ждём возврата ' .. fmtTime(remain2), 'running')
         log('CRIMINAL: no lines, wait return ' .. tostring(math.floor(remain2)) .. 's')
       elseif remain2 >= 180 then
-        saveStatus('criminal', false,
-          'возврат ' .. fmtTime(remain2) .. ' (> 3 мин)', 'error')
+        saveStatus('criminal', true,
+          'возврат ' .. fmtTime(remain2) .. ' (> 3 мин)', 'success')
         log('CRIMINAL: stop, march return ' .. tostring(math.floor(remain2)) .. 's')
         criminalSentCount = 0
         criminalCycle = false
@@ -7060,6 +7121,7 @@ local function update()
           miningPrevType = st and st.mining_type
           miningPrevLevel = st and st.mining_level
           miningSentCount = 0
+          MINING_SENT = {}
           miningBlocked = false
           GATHER_LEVEL = nil
           log('MINING: settings changed, reset')
@@ -7076,7 +7138,7 @@ local function update()
               'running')
             log('GATHER: wait criminal marches ' .. tostring(math.floor(remain)) .. 's')
           elseif freeLines <= 0 then
-            stopMining('нет свободных линий марша', true)
+            stopMining('нет свободных линий марша', false)
           else
             local tp = tonumber(st.mining_type) or 3
             local lv = tonumber(st.mining_level) or 6
