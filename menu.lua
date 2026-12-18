@@ -2910,10 +2910,7 @@ local function wrapDispatcher()
               pcall(function() tok = pr.token end)
               log('CHECKLOGIN_RES pid=' .. tostring(pid) .. ' check_token=' .. tostring(ct)
                   .. ' token_len=' .. tostring(tok and #tok or 0))
-              if ct == false then
-                saveStatus('login', false, 'ошибка входа (check_token=false)', 'error')
-                log('LOGIN ERROR: check_token=false -> status')
-              elseif ct == true then
+              if ct == true then
                 saveStatus('login', true, 'вход выполнен', 'success')
               end
             end)
