@@ -6587,6 +6587,73 @@ function tryHookAlertWindow()
     end
     a.done = true
     log('ALERT HOOK: ok')
+    -- диагностика-2: классы xyd и все вызовы методов алертов/сообщений
+    if not xyd.__modclassdump then
+      xyd.__modclassdump = true
+      pcall(function()
+        for k, v in pairs(xyd) do
+          if type(k) == 'string' then
+            local kl = string.lower(k)
+            if kl:find('alert') or kl:find('tip') or kl:find('window') or kl:find('msg') or kl:find('dialog') then
+              local ms = {}
+              if type(v) == 'table' then
+                for mk, mv in pairs(v) do
+                  if type(mk) == 'string' and type(mv) == 'function' then ms[#ms+1] = mk end
+                end
+                local mt = getmetatable(v)
+                if type(mt) == 'table' and type(mt.__index) == 'table' then
+                  for mk, mv in pairs(mt.__index) do
+                    if type(mk) == 'string' and type(mv) == 'function' then ms[#ms+1] = mk end
+                  end
+                end
+              end
+              log('XYD ' .. k .. ': ' .. table.concat(ms, ','))
+            end
+          end
+        end
+      end)
+    end
+
+    if not xyd.__modalertall then
+      xyd.__modalertall = true
+      pcall(function()
+        local function wrapAll(obj, tag)
+          if type(obj) ~= 'table' then return end
+          local names = {}
+          for k, v in pairs(obj) do
+            if type(k) == 'string' and type(v) == 'function' then names[#names+1] = k end
+          end
+          for _, k in ipairs(names) do
+            if not obj['__modw_' .. k] then
+              obj['__modw_' .. k] = true
+              local orig = obj[k]
+              obj[k] = function(self, ...)
+                local _a = { ... }
+                pcall(function()
+                  local a = {}
+                  for i = 1, #_a do
+                    local x = _a[i]
+                    if type(x) == 'string' or type(x) == 'number' then a[#a+1] = tostring(x) end
+                  end
+                  log('ALERTCALL ' .. tag .. '.' .. k .. ': ' .. table.concat(a, ' | '))
+                end)
+                return orig(self, ...)
+              end
+            end
+          end
+        end
+        local cls = xyd and xyd.LoadingAlertWindow
+        if type(cls) == 'table' then
+          wrapAll(cls, 'cls')
+          local mt = getmetatable(cls)
+          if type(mt) == 'table' and type(mt.__index) == 'table' then wrapAll(mt.__index, 'clsidx') end
+        end
+        local M = xyd and xyd.MsgManager
+        local inst = M and type(M) == 'table' and type(M.get) == 'function' and M.get()
+        if type(inst) == 'table' then wrapAll(inst, 'msg') end
+        log('ALERTCALL wrapped')
+      end)
+    end
   end)
 end
 
