@@ -3160,6 +3160,35 @@ local function wrapDispatcher()
         log('mainscene wrapped')
       end)
     end
+
+    if not xyd.__modmsgwrapped then
+      xyd.__modmsgwrapped = true
+      pcall(function()
+        local M = xyd.MsgManager
+        local inst = M and M.get and M.get()
+        if inst then
+          for _, mname in ipairs({'addMsgToList', 'addMsg', 'addTip'}) do
+            local orig = inst[mname]
+            if type(orig) == 'function' and not inst['__modm_' .. mname] then
+              inst['__modm_' .. mname] = true
+              inst[mname] = function(self, arg, ...)
+                pcall(function()
+                  local desc = ''
+                  if type(arg) == 'table' then desc = tostring(arg.commondesc or '') end
+                  if desc ~= 'Игра под управлением Митяй Бот' then
+                    local d = ''
+                    pcall(function() d = tostring(dumpProto and dumpProto(arg) or arg) end)
+                    log('MSG ' .. mname .. ': ' .. d)
+                  end
+                end)
+                return orig(self, arg, ...)
+              end
+            end
+          end
+          log('msgmanager wrapped')
+        end
+      end)
+    end
   end)
 end
 
@@ -6522,6 +6551,14 @@ function tryHookAlertWindow()
     local orig = holder.Show
     holder.Show = function(self, ...)
       local _args = { ... }
+      pcall(function()
+        local dbg = {}
+        for i = 1, #_args do
+          local v = _args[i]
+          if type(v) == 'string' or type(v) == 'number' then dbg[#dbg+1] = tostring(v) end
+        end
+        log('ALERT SHOW: ' .. table.concat(dbg, ' | '))
+      end)
       pcall(function()
         local code, text = alertParseCode(unpack(_args))
         if code then
