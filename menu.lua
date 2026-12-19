@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -161,6 +161,8 @@ local RES_NAMES = { [0] = "Карго", [1] = "Металл", [2] = "Аммун�
 local function resName(tp) return RES_NAMES[tonumber(tp)] or ("тип " .. tostring(tp)) end
 local pickGatherArmyGame
 local gatherAwaitPoint = nil
+gatherSentPts = gatherSentPts or {}
+GATHER_DUP_TTL = 60
 local gatherWinAt = nil
 local gatherWinPos = nil
 local sendGatherMarch
@@ -804,7 +806,7 @@ end
 local function sendMarchTo(x, y, resID, resNum)
   local ok, err = pcall(function()
     local weight = 1
-    pcall(function() weight = xyd.tables.misc:getResourceWeight(resID) end)
+    pcall(function() local gt = tonumber(xyd.tables.gather:getType(resID)); local wm = {[0]=1,[1]=24,[2]=6,[3]=1}; weight = wm[gt] or tonumber(xyd.tables.misc:getResourceWeight(gt)) or 1 end)
     if not weight or weight <= 0 then weight = 1 end
     local needLoad = math.ceil((resNum or 0) * weight)
 
@@ -3168,6 +3170,7 @@ end
 
 -- точная копия подбора игры: WEIGHT (груз) + sortByLoad
 pickGatherArmyGame = function(needLoad)
+  -- [MOD] точная копия игры: sortByWeight (+WeightBestID первым) + sortByLoad
   local am = xyd.ModelManager.get():loadModel(xyd.ModelType.ARMY)
   local list = {}
   pcall(function()
@@ -3192,24 +3195,47 @@ pickGatherArmyGame = function(needLoad)
     pcall(function() bb = armyConf:getArm(b.armyID) or 0 end)
     return aa < bb
   end)
-  local restLoad = needLoad or 0
+  for i = #list, 1, -1 do
+    if tonumber(list[i].armyID) == 12040002 then
+      local sp = table.remove(list, i)
+      table.insert(list, 1, sp)
+      break
+    end
+  end
+  local restLoadNum = needLoad or 0
+  local limitNum = nil
+  pcall(function() limitNum = tonumber(xyd.getMarchSoldierNumLimit()) end)
+  local restSoldierNum = limitNum
+  local loadBuff = 0
+  pcall(function() loadBuff = xyd.tables.buff:calcBuffValueByType(xyd.BuffEffectType.Soldier_Load) end)
+  local singleBuffCache = {}
+  local win = nil
+  pcall(function() win = xyd.WindowManager.get():getWindow("march_window") end)
+  if win then
+    pcall(function() if win.getLimitNum then limitNum = win:getLimitNum() end end)
+    pcall(function() if win.targetTotalNum_ then limitNum = math.min(limitNum, win.targetTotalNum_) end end)
+    pcall(function() if win.totalLoadNum_ then restLoadNum = win.totalLoadNum_ end end)
+  end
   local out = {}
   for _, d in ipairs(list) do
-    if restLoad <= 0 then break end
     local load = 1
-    pcall(function() load = tonumber(armyConf:getLoad(d.armyID)) or 1 end)
-    if load <= 0 then load = 1 end
-    local totalLoad = load * d.totalNum
-    local take
-    if restLoad >= totalLoad then
-      take = d.totalNum
+    pcall(function() load = tonumber(xyd.getArmyRealLoadWithCache(d.armyID, loadBuff, singleBuffCache)) or 1 end)
+    if not load or load <= 0 then load = 1 end
+    local totalNum = d.totalNum
+    local totalLoad = load * totalNum
+    local take = 0
+    if restSoldierNum and restLoadNum >= totalLoad and totalNum <= restSoldierNum then
+      take = totalNum
+      restLoadNum = restLoadNum - totalLoad
+      restSoldierNum = restSoldierNum - totalNum
     else
-      take = math.ceil(restLoad / load)
+      take = math.min(math.ceil(restLoadNum / load), restSoldierNum or math.ceil(restLoadNum / load))
+      restLoadNum = 0
+      restSoldierNum = 0
     end
     if take > 0 then
       table.insert(out, { id = d.armyID, num = take })
     end
-    restLoad = restLoad - take * load
   end
   return out
 end
@@ -3235,7 +3261,7 @@ local function onSinglePoint(event)
       local num = tonumber(pt.resource_num) or 0
       local rid = pt.resource_id
       local weight = 1
-      pcall(function() weight = tonumber(xyd.tables.misc:getResourceWeight(rid)) or 1 end)
+      pcall(function() local gt = tonumber(xyd.tables.gather:getType(rid)); local wm = {[0]=1,[1]=24,[2]=6,[3]=1}; weight = wm[gt] or tonumber(xyd.tables.misc:getResourceWeight(gt)) or 1 end)
       if weight <= 0 then weight = 1 end
       local totalLoad = math.ceil(num * weight)
       gatherAwaitPoint = nil
@@ -3246,6 +3272,17 @@ local function onSinglePoint(event)
         return
       end
       local x, y = pt.x, pt.y
+      gkey = tostring(x) .. ',' .. tostring(y)
+      do
+        local now = Time.time
+        for k, t in pairs(gatherSentPts) do
+          if now - t > 3600 then gatherSentPts[k] = nil end
+        end
+        if gatherSentPts[gkey] and (now - gatherSentPts[gkey]) < GATHER_DUP_TTL then
+          log('GATHER: duplicate point ' .. gkey .. ' sent ' .. tostring(math.floor(now - gatherSentPts[gkey])) .. 's ago -> skip')
+          return
+        end
+      end
       local army = pickGatherArmyGame(totalLoad)
       if #army == 0 then
         stopMining('войска закончились', true)
@@ -3265,6 +3302,7 @@ local function onSinglePoint(event)
         if #ids < 8 then table.insert(ids, tostring(it.id) .. 'x' .. tostring(it.num)) end
       end
       xyd.Backend.get():request(xyd.mid.MARCH_TO_RESOURCE, msg)
+      gatherSentPts[gkey] = Time.time
       miningSentCount = miningSentCount + 1
       saveStatus('mining', true,
         string.format('отправлено x=%s y=%s · солдат %s (груз %s)',
@@ -6536,6 +6574,39 @@ end
 
 
 
+-- Тик возврата войск с добычи: боту уходит ближайший возврат (остаток секунд по серверному времени)
+function doGatherReturnTick(st)
+  if not botFlagExists() then return end
+  if not gameReady() then return end
+  if Time.time - (GATHER_RET_LAST or 0) < 5 then return end
+  GATHER_RET_LAST = Time.time
+  local best, bx, by = nil, nil, nil
+  local ok = pcall(function()
+    local m = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_MARCH)
+    local infos = m:getMarchAllInfos() or {}
+    local now = xyd.getServerTime()
+    for _, info in pairs(infos) do
+      if info:getMarchType() == xyd.MarchType.TO_RESOURCE
+      and info:getDirection() == xyd.MarchDirection.BACK then
+        local rem = info:getEndTime() - now
+        if rem and (best == nil or rem < best) then
+          best = rem
+          bx = info:getToX()
+          by = info:getToY()
+        end
+      end
+    end
+  end)
+  if not ok then return end
+  if best then
+    log('GATHER_RET: nearest return ' .. tostring(math.floor(best)) .. 's')
+    saveStatus('gather_return', true, 'возврат через ' .. tostring(math.floor(best)) .. 'с', 'running',
+      { remain = math.floor(best), x = tonumber(bx) or 0, y = tonumber(by) or 0 })
+  else
+    saveStatus('gather_return', false, 'нет возврата', 'idle')
+  end
+end
+
 local function update()
 
   -- приём команд по UDP (не блокирует)
@@ -7124,9 +7195,28 @@ local function update()
           MINING_SENT = {}
           miningBlocked = false
           GATHER_LEVEL = nil
+          gatherSentPts = {}
           log('MINING: settings changed, reset')
         end
-        if st and st.mining == true and not findPending and not miningBlocked
+
+        local _gathUid = nil
+        pcall(function() _gathUid = tostring(playerModel():getPlayerID() or "") end)
+        if _gathUid ~= "" and _gathUid ~= gatherSentUid then
+          gatherSentUid = _gathUid
+          gatherSentPts = {}
+          log('GATHER: new account, sent-points reset')
+        end
+        pcall(doGatherReturnTick, st)
+if miningBlocked and st and st.mining == true and gameReady() then
+  local _fl = 0
+  pcall(function() _fl = freeMarchLines() end)
+  if _fl and _fl > 0 then
+    miningBlocked = false
+    miningSentCount = 0
+    log('MINING: free lines (' .. tostring(_fl) .. ') -> unblock')
+  end
+end
+if st and st.mining == true and not findPending and not miningBlocked
            and gameReady() then
           local remain = 0
           pcall(function() remain = criminalRemain() end)
