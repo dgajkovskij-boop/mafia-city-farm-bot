@@ -1,19 +1,19 @@
 {
-    "bot":  {
-                "version":  "1.0.46",
-                "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.46/MafiaFarmBot.exe",
-                "sha256":  "f89069f4fc8af686e50f17f695f4cd779f98f4c52ea80786464f1e80cdbd1c0e"
-            },
-    "mod":  {
-                "version":  "2026-12-19-1",
-                "menu_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
-                "main_url":  "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
-                "sha256_menu":  "32b492fbb21aabfc78e21ad550cdb2426af179b13be9c40c5e7058a2c916eb98",
-                "sha256_main":  "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
-            },
-    "agent":  {
-                  "version":  "1.1.5",
-                  "url":  "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/agent-1.1.5/DiagAgent.exe",
-                  "sha256":  "ffd832081cb2f4cc673d0a6c742e481ce370b45b64e3ed20784c17d43f3173fb"
-              }
+  "bot": {
+    "version": "1.0.47",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.47/MafiaFarmBot.exe",
+    "sha256": "1e6adaaf90b93a3bf4976c6303c8e8e6e06250a42952d24ddbe370f72a7c14ad"
+  },
+  "mod": {
+    "version": "2026-12-23-1",
+    "menu_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
+    "main_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
+    "sha256_menu": "1b1b1646d0663addde780bed377ddaddba66e9b4c85094c6d1e0e06f6b209388",
+    "sha256_main": "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
+  },
+  "agent": {
+    "version": "1.1.5",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/agent-1.1.5/DiagAgent.exe",
+    "sha256": "ffd832081cb2f4cc673d0a6c742e481ce370b45b64e3ed20784c17d43f3173fb"
+  }
 }
