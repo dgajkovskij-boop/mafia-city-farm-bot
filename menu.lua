@@ -17,11 +17,11 @@ local log = function(s)
 end
 
 -- VIP: отправка статуса по TCP на ПК (10.0.2.2:8765)
-TCP_KEYS = { vip = true, buffs = true, resources = true,
+TCP_KEYS = { vip = true, buffs = true, resources = true, building = true, building_1 = true, building_2 = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true, misc = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -353,6 +353,10 @@ local function readSettings()
            criminal_use_energy_items = useEnergy,
            mining = pick("mining"), mining_type = miningType, mining_level = miningLevel,
            train = trainFlag, train_cfg = trainCfg, lang = lang,
+           building = pick("building"),
+           building_mode = (text:match('"building_mode"%s*:%s*"(%a+)"') or 'all'),
+           building_villa_target = tonumber(text:match('"building_villa_target"%s*:%s*(%d+)')) or 5,
+           building_second_builder = pick("building_second_builder"),
            buffs = pick("buffs"),
            clan = pick("clan"),
            clan_invest = pick("clan_invest"), clan_gold = pick("clan_gold"),
@@ -378,6 +382,7 @@ local function readSettings()
            gems_name = (text:match('"gems_name"%s*:%s*"([%w_]+)"') or 'random'),
            active_skills = pick("active_skills"),
            active_skills_list = (text:match('"active_skills_list"%s*:%s*"([%d,]*)"') or ''),
+  carmod_lottery = pick("carmod_lottery"),
            boost_chips = pick("boost_chips"), boost_civi = pick("boost_civi") }
 end
 
@@ -6607,6 +6612,779 @@ function doGatherReturnTick(st)
   end
 end
 
+-- Тик «Прочее»: бесплатные вытяжки модификаций (обычная и особая лотереи)
+function doCarmodLotteryTick(st)
+  if not CARMOD_LOT_DBG then CARMOD_LOT_DBG = 0 end
+  if Time.time - CARMOD_LOT_DBG > 30 then
+    CARMOD_LOT_DBG = Time.time
+    log('CARMOD_LOTTERY: enter st=' .. tostring(st and st.carmod_lottery) .. ' boton=' .. tostring(botFlagExists()) .. ' game=' .. tostring(gameReady()))
+  end
+  if not botFlagExists() then return end
+  if not st or st.carmod_lottery ~= true then return end
+  if not gameReady() then return end
+  if Time.time - (CARMOD_LOT_LAST or 0) < 60 then return end
+  CARMOD_LOT_LAST = Time.time
+  local ok, err = pcall(function()
+    local cm = xyd.ModelManager.get():loadModel(xyd.ModelType.CARMOD)
+    log('CARMOD_LOTTERY: tick model=' .. tostring(cm) .. ' got=' .. tostring(cm and cm.carmodInfoGot_))
+    if not cm or not cm.carmodInfoGot_ then return end
+    local drew = {}
+    for _, lt in ipairs({1, 2}) do
+      local fi = (cm.freeTimeInfoByLType_ and cm.freeTimeInfoByLType_[lt]) or {}
+      local last = fi.lastFreeTime or 0
+      local iv = cm.freeTimeIntervals_ and cm.freeTimeIntervals_[lt]
+      local ready = iv and xyd.isTimeUp(xyd.getServerTime(), last + iv)
+      if lt == 1 and ready then
+        local maxd = cm.ltype1MaxFreeTimePerDay_ or 0
+        if maxd <= (fi.todayFreeTimes or 0) then ready = false end
+      end
+      if ready then
+        cm:requestLottery(lt, 1, true)
+        table.insert(drew, tostring(lt))
+      end
+    end
+    if #drew > 0 then
+      saveStatus('misc', true, 'бесплатные вытяжки: ' .. table.concat(drew, ','), 'running')
+      log('CARMOD_LOTTERY: free types=' .. table.concat(drew, ','))
+    else
+      saveStatus('misc', true, 'бесплатных вытяжек нет', 'success')
+    end
+  end)
+  if not ok then log('CARMOD_LOTTERY: err ' .. tostring(err)) end
+end
+
+-- ===== AUTO-BUILDING (bot feature) =====
+MOD_BUILDING_AUTO = (function()
+-- Режимы:
+--   all       : Вилла + все текущие здания (и ресурсные на вырост) до building_villa_target
+--   resources : только реально производящие ресурсы здания до текущего уровня Виллы
+local BUI_ALL_ORDER = {101, 301, 401, 402, 405, 103, 105, 107, 202, 201, 303, 406, 104, 108, 203, 204, 205,
+  102, 106, 109, 110, 138, 151, 206, 302, 403, 404, 407, 408, 409, 410, 411, 412, 413, 414, 415, 416, 417}
+
+-- дополняем базу всеми типами городских зданий из игры, включая будущие
+do
+  local seen = {}
+  for _, cat in ipairs(BUI_ALL_ORDER) do seen[cat] = true end
+  local extra = {}
+  if xyd and xyd.CityBuildingType then
+    for _, v in pairs(xyd.CityBuildingType) do
+      if type(v) == "number" and v > 0 and not seen[v] then
+        extra[#extra + 1] = v
+      end
+    end
+  end
+  table.sort(extra)
+  for _, v in ipairs(extra) do
+    BUI_ALL_ORDER[#BUI_ALL_ORDER + 1] = v
+    seen[v] = true
+  end
+end
+local BUI_RES_ORDER = {401, 402, 403, 404, 407, 408, 412, 417}
+local BUI_LAST_TICK = 0
+local BUI_SECOND_TRY = 0
+local BUI_NO_ITEM_LOGGED = false
+local BUI_STATUS_SENT = {}
+local BUI_STATUS_AT = {}
+local BUI_STARTED = {}
+local BUI_PENDING = {}
+local BUI_LAST_ERROR = ""
+local BUI_DONE_LOGGED = false
+local BUI_LAST_LOG = 0
+
+local function bui_mode_resources(st)
+  local m = tostring((st and st.building_mode) or "all"):lower()
+  return m == "resources" or m == "resource" or m == "resources_only" or m == "only_resources"
+end
+
+local function bui_add(list, seen, cat)
+  cat = tonumber(cat) or 0
+  if cat > 0 and not seen[cat] then
+    seen[cat] = true
+    list[#list + 1] = cat
+  end
+end
+
+local function bui_add_list(list, seen, src)
+  if type(src) == "table" then
+    for _, cat in ipairs(src) do bui_add(list, seen, cat) end
+  end
+end
+
+local function bui_current_categories(bm, tbl)
+  local list, seen = {}, {}
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    local cat = 0
+    pcall(function() cat = tbl:getCategory(info:getRealTableID()) end)
+    bui_add(list, seen, cat)
+  end
+  table.sort(list)
+  return list
+end
+
+local function bui_current_res_categories(bm, tbl)
+  local list, seen = {}, {}
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    local typ = nil
+    pcall(function() typ = info:getCategory() end)
+    if typ and xyd.CATEGORY_TO_RES_KEY and xyd.CATEGORY_TO_RES_KEY[typ] then
+      local cat = 0
+      pcall(function() cat = tbl:getCategory(info:getRealTableID()) end)
+      bui_add(list, seen, cat)
+    end
+  end
+  table.sort(list)
+  return list
+end
+
+local function bui_targets(bm, tbl, st)
+  local list, seen = {}, {}
+  if bui_mode_resources(st) then
+    bui_add_list(list, seen, BUI_RES_ORDER)
+    for typ, key in pairs(xyd.CATEGORY_TO_RES_KEY or {}) do
+      if key then bui_add(list, seen, typ) end
+    end
+    bui_add_list(list, seen, bui_current_res_categories(bm, tbl))
+  else
+    bui_add_list(list, seen, BUI_ALL_ORDER)
+    bui_add_list(list, seen, BUI_RES_ORDER)
+    for typ, key in pairs(xyd.CATEGORY_TO_RES_KEY or {}) do
+      if key then bui_add(list, seen, typ) end
+    end
+    bui_add_list(list, seen, bui_current_categories(bm, tbl))
+  end
+  return list
+end
+
+local function bui_level(tbl, rid)
+  local ok, v = pcall(function() return tbl:getLevel(rid) end)
+  if ok then return tonumber(v) or 0 end
+  return 0
+end
+
+local function bui_cat_level(bm, tbl, cat)
+  local max = 0
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    local rid = info:getRealTableID()
+    local c = 0
+    pcall(function() c = tbl:getCategory(rid) end)
+    if c == cat then
+      local l = bui_level(tbl, rid)
+      if l > max then max = l end
+    end
+  end
+  return max
+end
+
+local function bui_target_level(bm, tbl, st)
+  if bui_mode_resources(st) then
+    return bui_cat_level(bm, tbl, 101)
+  end
+  local target = tonumber(st and st.building_villa_target) or 5
+  if target < 1 then target = 1 end
+  return target
+end
+
+local function bui_dep_order(bm, tbl, targets, targetLevel)
+  local cur = {}
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    local rid = info:getRealTableID()
+    local c, l = 0, 0
+    pcall(function() c = tbl:getCategory(rid) end)
+    l = bui_level(tbl, rid)
+    if c > 0 and l > (cur[c] or 0) then cur[c] = l end
+  end
+
+  local needed = {}
+  for _, cat in ipairs(targets or {}) do
+    local ids = nil
+    pcall(function() ids = tbl:getCategoryIDs(cat) end)
+    if ids and #ids > 0 then
+      local byLvl = {}
+      for _, id in ipairs(ids) do
+        local lv = bui_level(tbl, id)
+        if lv > 0 and (not byLvl[lv] or id > byLvl[lv]) then byLvl[lv] = id end
+      end
+      local startLvl = (cur[cat] or 0) + 1
+      for lv = startLvl, targetLevel do
+        local id = byLvl[lv]
+        if not id then break end
+        local ok, req = pcall(function() return tbl:getRequireBuilding(id) end)
+        if ok and req then
+          for _, rr in ipairs(req) do
+            if type(rr) == "number" and rr > 0 then
+              local c, l = 0, 0
+              pcall(function() c = tbl:getCategory(rr) end)
+              pcall(function() l = tbl:getLevel(rr) end)
+              if c > 0 and l > 0 and (cur[c] or 0) < l then
+                needed[c] = true
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  local dep, rest = {}, {}
+  for _, cat in ipairs(targets or {}) do
+    if needed[cat] then dep[#dep + 1] = cat else rest[#rest + 1] = cat end
+  end
+  for _, cat in ipairs(rest) do dep[#dep + 1] = cat end
+  return dep
+end
+
+local function bui_target_infos(bm, tbl, targets)
+  local order, seen = {}, {}
+  for i, cat in ipairs(targets) do
+    cat = tonumber(cat) or 0
+    if cat > 0 and not seen[cat] then
+      seen[cat] = true
+      order[cat] = i
+    end
+  end
+  local list = {}
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    local rid = info:getRealTableID()
+    local cat = 0
+    pcall(function() cat = tbl:getCategory(rid) end)
+    if order[cat] then
+      list[#list + 1] = {
+        info = info,
+        cat = cat,
+        ord = order[cat],
+        lvl = bui_level(tbl, rid),
+        id = info:getID(),
+      }
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.ord ~= b.ord then return a.ord < b.ord end
+    if a.lvl ~= b.lvl then return a.lvl < b.lvl end
+    return tostring(a.id) < tostring(b.id)
+  end)
+  return list
+end
+
+local function bui_count_free_workers(pm, bm)
+  local hired, flags = 0, 0
+  for i = 1, 2 do
+    local wi = pm:getWorkerInfoByID(i)
+    if wi and wi:isHired() then
+      hired = hired + 1
+      local working = false
+      pcall(function() working = wi:isWorking() end)
+      if working then flags = flags + 1 end
+    end
+  end
+  local busySet, busy = {}, 0
+  for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+    if info:getStatus() == xyd.CityBuildingStatus.BUILD then
+      local wid = 0
+      pcall(function() wid = tonumber(info:getWorkerID()) or 0 end)
+      if wid > 0 and not busySet[wid] then
+        busySet[wid] = true
+        busy = busy + 1
+      end
+    end
+  end
+  if flags > busy then busy = flags end
+  local free = hired - busy
+  if free < 0 then free = 0 end
+  return free
+end
+
+local function bui_requirements_met(bm, tbl, nextID)
+  local ok, req = pcall(function() return tbl:getRequireBuilding(nextID) end)
+  if not ok or not req then return true end
+  for _, rid in ipairs(req) do
+    if type(rid) == "number" and rid > 0 then
+      local c, l = 0, 0
+      pcall(function() c = tbl:getCategory(rid) end)
+      pcall(function() l = tbl:getLevel(rid) end)
+      if c and c > 0 and l and l > 0 and bui_cat_level(bm, tbl, c) < l then
+        return false, c, l
+      end
+    end
+  end
+  return true
+end
+
+local function bui_afford(pm, tbl, nextID)
+  local types = {
+    xyd.ResourceType.WOOD,
+    xyd.ResourceType.FOOD,
+    xyd.ResourceType.IRON,
+    xyd.ResourceType.MITHRIL,
+  }
+  for _, rt in ipairs(types) do
+    local need = 0
+    local okN = pcall(function() need = tonumber(tbl:getResourceByKey(nextID, rt)) or 0 end)
+    if okN and need > 0 then
+      local have = 0
+      pcall(function() have = tonumber(pm:getResourceByKey(rt)) or 0 end)
+      if have < need then return false, rt, need, have end
+    end
+  end
+  return true
+end
+
+local function bui_is_free_panel(id)
+  local open = false
+  pcall(function()
+    open = xyd.PanelManager.get():isOpen(xyd.PanelType.FREE_TIME, id)
+  end)
+  return open == true
+end
+
+local function bui_upgrade_no_fake(id)
+  local bs = xyd.BuildingScene.get()
+  local orig = bs.needDispatchFakeBuildingEvent
+  bs.needDispatchFakeBuildingEvent = function() return false end
+  local ok, err = pcall(function() bs:upgradeBuilding(id) end)
+  bs.needDispatchFakeBuildingEvent = orig
+  return ok, err
+end
+
+local function bui_free_no_fake(id)
+  local bs = xyd.BuildingScene.get()
+  local orig = bs.needDispatchFakeBuildingEvent
+  bs.needDispatchFakeBuildingEvent = function() return false end
+  local ok, err = pcall(function() bs:freeBuilding(id) end)
+  bs.needDispatchFakeBuildingEvent = orig
+  return ok, err
+end
+
+local function bui_use_resources(pm)
+  local bp = pm:getBackpack()
+  local wood, food = 0, 0
+  pcall(function() wood = tonumber(pm:getResourceByKey(xyd.ResourceType.WOOD)) or 0 end)
+  pcall(function() food = tonumber(pm:getResourceByKey(xyd.ResourceType.FOOD)) or 0 end)
+  if wood < 8000 then
+    local id = nil
+    if bp:getItemNum(21000006) and bp:getItemNum(21000006) > 0 then id = 21000006
+    elseif bp:getItemNum(21050017) and bp:getItemNum(21050017) > 0 then id = 21050017 end
+    if id then
+      local ok = pcall(function() xyd.ItemScene.get():useItem(id, 1) end)
+      log('BUILDING: resource_item wood id=' .. tostring(id) .. ' ok=' .. tostring(ok))
+    end
+  end
+  if food < 8000 then
+    local id = nil
+    if bp:getItemNum(21000036) and bp:getItemNum(21000036) > 0 then id = 21000036
+    elseif bp:getItemNum(21050017) and bp:getItemNum(21050017) > 0 then id = 21050017 end
+    if id then
+      local ok = pcall(function() xyd.ItemScene.get():useItem(id, 1) end)
+      log('BUILDING: resource_item food id=' .. tostring(id) .. ' ok=' .. tostring(ok))
+    end
+  end
+end
+
+local function bui_try_second_builder(pm, st, nowSrv)
+  if not (st and st.building_second_builder == true) then return end
+  local wi2 = pm:getWorkerInfoByID(2)
+  if not wi2 then return end
+  local hired = false
+  pcall(function() hired = wi2:isHired() end)
+  if hired then return end
+  local bp = pm:getBackpack()
+  local count = 0
+  pcall(function() count = tonumber(bp:getItemNum(21010001)) or 0 end)
+  if count < 1 then
+    if not BUI_NO_ITEM_LOGGED then
+      BUI_NO_ITEM_LOGGED = true
+      log('BUILDING: second builder item not found (21010001)')
+    end
+    return
+  end
+  BUI_NO_ITEM_LOGGED = false
+  if nowSrv < (BUI_SECOND_TRY or 0) then return end
+  BUI_SECOND_TRY = nowSrv + 60
+  local ok, err = pcall(function()
+    local msg = messages_pb.use_resource_item_req()
+    msg.item_id = 21010001
+    msg.item_num = 1
+    xyd.Backend.get():request(xyd.mid.USE_RESOURCE_ITEM, msg)
+  end)
+  log('BUILDING: second builder use item=21010001 count=' .. tostring(count) ..
+    ' ok=' .. tostring(ok) .. ' err=' .. tostring(err))
+end
+
+local function bui_lname(tbl, rid)
+  local name = ""
+  pcall(function()
+    local k = tbl:getName(rid)
+    if k and k ~= "" then
+      local ok, v = pcall(function() return __(k) end)
+      if ok and type(v) == "string" and v ~= "" then name = v end
+    end
+  end)
+  if name == "" then return "здание" end
+  return name
+end
+
+local function bui_missing_resources(pm, tbl, nextID)
+  local parts = {}
+  local function add(rt, nm)
+    local need, have = 0, 0
+    pcall(function() need = tonumber(tbl:getResourceByKey(nextID, rt)) or 0 end)
+    if need > 0 then
+      pcall(function() have = tonumber(pm:getResourceByKey(rt)) or 0 end)
+      if have < need then
+        parts[#parts + 1] = nm .. " " .. tostring(math.floor(have)) .. "/" .. tostring(math.floor(need))
+      end
+    end
+  end
+  add(xyd.ResourceType.WOOD, "дерево")
+  add(xyd.ResourceType.FOOD, "еда")
+  add(xyd.ResourceType.IRON, "железо")
+  add(xyd.ResourceType.MITHRIL, "мифрил")
+  if #parts > 0 then return table.concat(parts, ", ") end
+  return nil
+end
+
+local function bui_requirement_block(bm, tbl, nextID)
+  local ok, req = pcall(function() return tbl:getRequireBuilding(nextID) end)
+  if not ok or not req then return nil end
+  for _, rid in ipairs(req) do
+    if type(rid) == "number" and rid > 0 then
+      local c, l = 0, 0
+      pcall(function() c = tbl:getCategory(rid) end)
+      pcall(function() l = tbl:getLevel(rid) end)
+      if c > 0 and l > 0 then
+        local have = bui_cat_level(bm, tbl, c)
+        if have < l then
+          return {
+            name = bui_lname(tbl, rid),
+            target = bui_lname(tbl, nextID),
+            level = l,
+            have = have,
+            installed = have > 0,
+          }
+        end
+      end
+    end
+  end
+  return nil
+end
+
+local function bui_fmt_sec(sec)
+  sec = math.max(0, math.floor(tonumber(sec) or 0))
+  return string.format("%d:%02d", math.floor(sec / 60), sec % 60)
+end
+
+local function bui_wait_text(pm, remain)
+  remain = math.max(0, tonumber(remain) or 0)
+  if remain <= 120 then
+    return "Ожидание завершения: осталось " .. bui_fmt_sec(remain)
+  end
+  local freeTime = 0
+  pcall(function() freeTime = tonumber(pm:getBuildingFreeTime()) or 0 end)
+  if freeTime > 0 and remain > freeTime and (remain - freeTime) <= 120 then
+    return "Ожидание завершения: «Даром» через " .. bui_fmt_sec(remain - freeTime)
+  end
+  return nil
+end
+
+local function bui_worker_hired(pm, i)
+  local hired = false
+  local wi = pm and pm:getWorkerInfoByID(i)
+  if wi then pcall(function() hired = wi:isHired() end) end
+  return hired == true
+end
+
+local function bui_compute_statuses(pm, bm, tbl, targetInfos, targetLevel, st, nowSrv)
+  local done = #targetInfos > 0
+  local pending = {}
+  for _, ent in ipairs(targetInfos) do
+    local info = ent.info
+    local stt = info:getStatus()
+    local lvl = bui_level(tbl, info:getRealTableID())
+    if lvl < targetLevel or stt == xyd.CityBuildingStatus.BUILD then
+      done = false
+    end
+    if stt == xyd.CityBuildingStatus.FREE and lvl < targetLevel then
+      pending[#pending + 1] = ent
+    end
+  end
+
+  local active, activeList = {}, {}
+  for i = 1, 2 do
+    local info = nil
+    pcall(function() info = bm:getBuildingInfoByWorkerID(i) end)
+    if info and info:getStatus() == xyd.CityBuildingStatus.BUILD then
+      local rid = info:getRealTableID()
+      local endT = 0
+      pcall(function() endT = info:getEndTime() or 0 end)
+      local rec = {
+        id = info:getID(),
+        rid = rid,
+        lvl = bui_level(tbl, rid),
+        name = bui_lname(tbl, rid),
+        endT = endT,
+      }
+      active[i] = rec
+      activeList[#activeList + 1] = rec
+    end
+  end
+
+  local pendingStarts = {}
+  for _, p in ipairs(BUI_PENDING or {}) do
+    local isActive = false
+    for _, rec in ipairs(activeList) do
+      if rec.id == p.id then isActive = true; break end
+    end
+    if not isActive and nowSrv - (p.at or 0) <= 20 then
+      pendingStarts[#pendingStarts + 1] = p
+    end
+  end
+  BUI_PENDING = pendingStarts
+  local pendingStartIdx = 0
+
+  local item2 = 0
+  local bp = nil
+  pcall(function() bp = pm:getBackpack() end)
+  if bp then pcall(function() item2 = tonumber(bp:getItemNum(21010001)) or 0 end) end
+
+  local function all_done_row()
+    return { ok = true, state = "success",
+             text = "Все постройки в этом режиме завершены · уровень " .. tostring(targetLevel) }
+  end
+
+  local function active_row(rec)
+    local remain = math.max(0, (rec.endT or 0) - nowSrv)
+    local wt = bui_wait_text(pm, remain)
+    if wt then return { ok = true, state = "running", text = wt } end
+    local prefix = "Стройка ещё идёт: "
+    local started = BUI_STARTED[rec.id]
+    if started and nowSrv - started <= 45 then prefix = "Запущена постройка: " end
+    return { ok = true, state = "success",
+             text = prefix .. rec.name .. " · ур. " .. tostring(rec.lvl) }
+  end
+
+  local function pending_error(ent)
+    local info = ent.info
+    local rid = info:getRealTableID()
+    local lvl = bui_level(tbl, rid)
+    local nm = bui_lname(tbl, rid)
+    local nextID = tbl:getNextBuilding(rid)
+    if not nextID or nextID == -1 then
+      return { ok = false, state = "error",
+               text = "Неизвестная ошибка: нет следующего уровня для " .. nm }
+    end
+    local rb = bui_requirement_block(bm, tbl, nextID)
+    if rb then
+      local tgt = (rb.target ~= "" and rb.target) or nm
+      if rb.installed then
+        return { ok = false, state = "error",
+                 text = "Не выполнены условия: для " .. tgt .. " нужен " .. rb.name ..
+                   " (ур. " .. tostring(rb.level) .. ")" }
+      end
+      return { ok = false, state = "error",
+               text = "Не выполнены условия: для " .. tgt .. " не установлен " .. rb.name }
+    end
+    local miss = bui_missing_resources(pm, tbl, nextID)
+    if miss then
+      return { ok = false, state = "error",
+               text = "Не хватает ресурсов: " .. nm .. " · ур. " .. tostring(lvl) .. " — " .. miss }
+    end
+    if BUI_LAST_ERROR and BUI_LAST_ERROR ~= "" then
+      return { ok = false, state = "error", text = "Неизвестная ошибка: " .. BUI_LAST_ERROR }
+    end
+    return { ok = false, state = "error",
+             text = "Неизвестная ошибка: не удалось запустить строительство " .. nm }
+  end
+
+  local function idle_row(worker)
+    if not done and pendingStartIdx < #pendingStarts and bui_worker_hired(pm, worker) then
+      pendingStartIdx = pendingStartIdx + 1
+      local p = pendingStarts[pendingStartIdx]
+      return { ok = true, state = "success",
+               text = "Запущена постройка: " .. p.name .. " · ур. " .. tostring(p.lvl) }
+    end
+    if not done and worker == 2 and st and st.building_second_builder == true then
+      local hired = bui_worker_hired(pm, 2)
+      if not hired and item2 < 1 then
+        return { ok = false, state = "error",
+                 text = "Не удалось запустить строителя: нет доступных предметов" }
+      end
+    end
+    if not done and #pending > 0 then
+      return pending_error(pending[1])
+    end
+    if not done and #activeList > 0 then
+      local rec = activeList[1]
+      return { ok = true, state = "success",
+               text = "Стройка ещё идёт: " .. rec.name .. " · ур. " .. tostring(rec.lvl) }
+    end
+    if not done then
+      if #targetInfos == 0 then
+        return { ok = false, state = "error", text = "Неизвестная ошибка: нет целевых зданий" }
+      end
+      for _, ent in ipairs(targetInfos) do
+        local info = ent.info
+        local lvl = bui_level(tbl, info:getRealTableID())
+        if lvl < targetLevel or info:getStatus() == xyd.CityBuildingStatus.BUILD then
+          local nm = bui_lname(tbl, info:getRealTableID())
+          return { ok = false, state = "error",
+                   text = "Неизвестная ошибка: " .. nm .. " недоступно для строительства" }
+        end
+      end
+      return { ok = false, state = "error", text = "Неизвестная ошибка: нет доступных построек" }
+    end
+    return all_done_row()
+  end
+
+  local r1 = active[1] and active_row(active[1]) or idle_row(1)
+  local r2 = active[2] and active_row(active[2]) or idle_row(2)
+  return done, r1, r2
+end
+
+local function bui_status_key(key, ok, text, state)
+  local outText = tostring(text or "")
+  if key == "building_1" or key == "building_2" then
+    outText = outText .. " · " .. os.date("%H:%M:%S")
+  end
+  local sig = outText .. '|' .. tostring(state) .. '|' .. tostring(ok)
+  local now = os.time()
+  if BUI_STATUS_SENT[key] ~= sig or now - (BUI_STATUS_AT[key] or 0) >= 20 then
+    BUI_STATUS_SENT[key] = sig
+    BUI_STATUS_AT[key] = now
+    saveStatus(key, ok, outText, state)
+  end
+end
+
+local function doBuildingTick(st)
+  if not (st and st.building == true) then return end
+  if not gameReady() then return end
+  local nowT = Time.time
+  if nowT - (BUI_LAST_TICK or 0) < 15 then return end
+  BUI_LAST_TICK = nowT
+  BUI_LAST_ERROR = ""
+
+  local pm = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_PLAYER)
+  local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
+  local tbl = xyd.tables.buildings
+  local bs = xyd.BuildingScene.get()
+  if not pm or not bm or not bs then return end
+  local nowSrv = xyd.getServerTime()
+  local resMode = bui_mode_resources(st)
+  local targets = bui_targets(bm, tbl, st)
+  local targetLevel = bui_target_level(bm, tbl, st)
+  if not resMode then
+    targets = bui_dep_order(bm, tbl, targets, targetLevel)
+  end
+  local targetInfos = bui_target_infos(bm, tbl, targets)
+
+  bui_try_second_builder(pm, st, nowSrv)
+
+  local changed = false
+  for id, info in pairs(bm:getAllBuildingInfos() or {}) do
+    if info:getStatus() == xyd.CityBuildingStatus.BUILD then
+      local button = bui_is_free_panel(id)
+      local expired = info:getEndTime() <= nowSrv
+      if button or expired then
+        local ok, err = bui_free_no_fake(id)
+        log('BUILDING: free id=' .. tostring(id) .. ' button=' .. tostring(button) ..
+          ' expired=' .. tostring(expired) .. ' ok=' .. tostring(ok) .. ' err=' .. tostring(err))
+        if ok then
+          BUI_STARTED[id] = nil
+        else
+          BUI_LAST_ERROR = tostring(err or "")
+        end
+        changed = true
+      end
+    end
+  end
+
+  bui_use_resources(pm)
+  local freeCount = bui_count_free_workers(pm, bm)
+  if nowT - (BUI_LAST_LOG or 0) >= 60 then
+    BUI_LAST_LOG = nowT
+    log('BUILDING: tick mode=' .. (resMode and 'resources' or 'all') ..
+      ' target=' .. tostring(targetLevel) .. ' freeWorkers=' .. tostring(freeCount) ..
+      ' buildings=' .. tostring(#targetInfos))
+  end
+  if freeCount > 0 then
+    for _, ent in ipairs(targetInfos) do
+      if freeCount <= 0 then break end
+      local info = ent.info
+      local rid = info:getRealTableID()
+      local lvl = bui_level(tbl, rid)
+      local targetNow = bui_target_level(bm, tbl, st)
+      if info:getStatus() == xyd.CityBuildingStatus.FREE and lvl < targetNow then
+        local nextID = tbl:getNextBuilding(rid)
+        if nextID and nextID ~= -1 then
+          local reqOk, rc, rl = bui_requirements_met(bm, tbl, nextID)
+          if reqOk then
+            local afford, rt, need, have = bui_afford(pm, tbl, nextID)
+            if afford then
+              local ok, err = bui_upgrade_no_fake(info:getID())
+              log('BUILDING: start cat=' .. tostring(ent.cat) .. ' id=' .. tostring(info:getID()) ..
+                ' from=' .. tostring(lvl) .. ' next=' .. tostring(nextID) .. ' ok=' .. tostring(ok) ..
+                ' err=' .. tostring(err))
+              if ok then
+                freeCount = freeCount - 1
+                changed = true
+                BUI_STARTED[info:getID()] = nowSrv
+                BUI_PENDING[#BUI_PENDING + 1] = {
+                  id = info:getID(),
+                  name = bui_lname(tbl, rid),
+                  lvl = lvl,
+                  at = nowSrv,
+                }
+              else
+                BUI_LAST_ERROR = tostring(err or "")
+              end
+            else
+              log('BUILDING: WAIT_RESOURCE cat=' .. tostring(ent.cat) .. ' res=' .. tostring(rt) ..
+                ' have=' .. tostring(have) .. ' need=' .. tostring(need))
+            end
+          else
+            log('BUILDING: WAIT_REQ cat=' .. tostring(ent.cat) .. ' needCat=' .. tostring(rc) ..
+              ' needLvl=' .. tostring(rl))
+          end
+        end
+      end
+    end
+  end
+
+  local done, row1, row2 = bui_compute_statuses(pm, bm, tbl, targetInfos, targetLevel, st, nowSrv)
+  bui_status_key('building_1', row1.ok, row1.text, row1.state)
+  bui_status_key('building_2', row2.ok, row2.text, row2.state)
+
+  local modeLabel = resMode and 'resources' or 'all'
+  local hasBlue = (row1.state == 'running') or (row2.state == 'running')
+  local rowError = (row1.state == 'error') or (row2.state == 'error')
+  if #targetInfos == 0 then
+    BUI_DONE_LOGGED = false
+    bui_status_key('building', false, 'ошибка: нет целевых зданий', 'error')
+  elseif hasBlue then
+    BUI_DONE_LOGGED = false
+    bui_status_key('building', true, 'ожидание завершения строительства', 'running')
+  elseif rowError then
+    BUI_DONE_LOGGED = false
+    local errText = row1.state == 'error' and row1.text or row2.text
+    bui_status_key('building', false, errText, 'error')
+  elseif done then
+    if not BUI_DONE_LOGGED then
+      BUI_DONE_LOGGED = true
+      log('BUILDING: ALL_DONE mode=' .. modeLabel .. ' target=' .. tostring(targetLevel))
+    end
+    bui_status_key('building', true, 'цели достигнуты (режим ' .. modeLabel .. ')', 'success')
+  else
+    BUI_DONE_LOGGED = false
+    if changed then
+      log('BUILDING: tick changed(' .. modeLabel .. ') target=' .. tostring(targetLevel))
+    end
+    bui_status_key('building', true, 'стройка идёт; новых действий сейчас нет', 'success')
+  end
+end
+return {
+  tick = doBuildingTick,
+  off = function() BUI_LAST_TICK = 0 end,
+}
+end)()
+
 local function update()
 
   -- приём команд по UDP (не блокирует)
@@ -7102,6 +7880,9 @@ local function update()
       if not botOn then
         statusTable = {}
         statusUid = nil
+        pcall(function()
+          if MOD_BUILDING_AUTO and MOD_BUILDING_AUTO.off then MOD_BUILDING_AUTO.off() end
+        end)
         -- очищаем и файл статусов, чтобы морда не показывала старые
         if not BOT_STATUS_CLEARED then
           BOT_STATUS_CLEARED = true
@@ -7156,6 +7937,8 @@ local function update()
         end
         -- тренировка войск
         pcall(doTrainTick, st)
+        -- автостройка зданий
+        pcall(MOD_BUILDING_AUTO.tick, st)
         -- усиления производства
         local okB, errB = pcall(doBuffsTick, st)
         if not okB then log('BUFFS ERR: ' .. tostring(errB)) end
@@ -7207,6 +7990,8 @@ local function update()
           log('GATHER: new account, sent-points reset')
         end
         pcall(doGatherReturnTick, st)
+  if Time.time - (CARMOD_CALL_DBG or 0) > 30 then CARMOD_CALL_DBG = Time.time; log('CARMOD_CALL st=' .. tostring(st and st.carmod_lottery) .. ' type=' .. tostring(type(doCarmodLotteryTick))) end
+  pcall(doCarmodLotteryTick, st)
 if miningBlocked and st and st.mining == true and gameReady() then
   local _fl = 0
   pcall(function() _fl = freeMarchLines() end)
