@@ -1,8 +1,8 @@
 {
   "bot": {
-    "version": "1.0.49",
-    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.49/MafiaFarmBot.exe",
-    "sha256": "1b81ec5f87064baf6da9fcf1328897b1ad85daf0ac3bd05402dccf8c9867dd21"
+    "version": "1.0.50",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.50/MafiaFarmBot.exe",
+    "sha256": "03f0f9f67d524891e4b972cd2850c009e9c5a6132b9d12bc92bdf8a6352fd659"
   },
   "mod": {
     "version": "2026-12-26-1",
