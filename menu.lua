@@ -17,7 +17,7 @@ local log = function(s)
 end
 
 -- VIP: отправка статуса по TCP на ПК (10.0.2.2:8765)
-TCP_KEYS = { vip = true, buffs = true, resources = true, building = true, building_1 = true, building_2 = true,
+TCP_KEYS = { vip = true, buffs = true, resources = true, building = true, building_1 = true, building_2 = true, investment = true,
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
@@ -357,6 +357,8 @@ local function readSettings()
            building_mode = (text:match('"building_mode"%s*:%s*"(%a+)"') or 'all'),
            building_villa_target = tonumber(text:match('"building_villa_target"%s*:%s*(%d+)')) or 5,
            building_second_builder = pick("building_second_builder"),
+           investment = pick("investment"),
+           investment_type = tonumber(text:match('"investment_type"%s*:%s*(%d+)')) or 2,
            buffs = pick("buffs"),
            clan = pick("clan"),
            clan_invest = pick("clan_invest"), clan_gold = pick("clan_gold"),
@@ -1219,7 +1221,8 @@ local function buildDefaultArmy()
 end
 
 -- Отправляет default атаку
-local function sendDefaultAttack(x, y, monsterID)
+local function sendDefaultAttack(x, y, monsterID, streetkingID)
+  local sent = false
   local ok, err = pcall(function()
     local tili, need = 0, 0
     pcall(function() tili = playerModel():getTili() end)
@@ -1241,6 +1244,7 @@ local function sendDefaultAttack(x, y, monsterID)
     local msg = messages_pb.march_to_monster_req()
     msg.to_x = x
     msg.to_y = y
+    if streetkingID and streetkingID ~= 0 then msg.streetking_id = streetkingID end
     local ids = {}
     for _, it in ipairs(army) do
       local a = messages_pb.army_info()
@@ -1250,8 +1254,9 @@ local function sendDefaultAttack(x, y, monsterID)
       table.insert(ids, tostring(it.id) .. 'x' .. tostring(it.num))
     end
     log('ATK-DEF: x=' .. tostring(x) .. ' y=' .. tostring(y) .. ' total=' .. tostring(total)
-        .. ' [' .. table.concat(ids, ',') .. ']')
+        .. ' sk=' .. tostring(streetkingID) .. ' [' .. table.concat(ids, ',') .. ']')
     xyd.Backend.get():request(xyd.mid.MARCH_TO_MONSTER, msg)
+    sent = true
     local energy_after = math.max(0, tili - (need or 0))
     criminalPending = { x = x, y = y, energy = energy_after, at = Time.time }
     criminalLastSentAt = Time.time
@@ -1265,10 +1270,12 @@ local function sendDefaultAttack(x, y, monsterID)
     log('STATUS: criminal march sent (default army)')
   end)
   if not ok then log('ATK-DEF error: ' .. tostring(err)) end
+  return sent
 end
 
 -- Отправляет formation атаку
-local function sendFormationAttack(x, y, monsterID, fid)
+local function sendFormationAttack(x, y, monsterID, fid, streetkingID)
+  local sent = false
   local ok, err = pcall(function()
     local tili, need = 0, 0
     pcall(function() tili = playerModel():getTili() end)
@@ -1290,6 +1297,7 @@ local function sendFormationAttack(x, y, monsterID, fid)
     local msg = messages_pb.march_to_monster_req()
     msg.to_x = x
     msg.to_y = y
+    if streetkingID and streetkingID ~= 0 then msg.streetking_id = streetkingID end
     local ids = {}
     for _, it in ipairs(army) do
       local a = messages_pb.army_info()
@@ -1299,8 +1307,9 @@ local function sendFormationAttack(x, y, monsterID, fid)
       table.insert(ids, tostring(it.id) .. 'x' .. tostring(it.num))
     end
     log('ATK-F1: x=' .. tostring(x) .. ' y=' .. tostring(y) .. ' total=' .. tostring(total)
-        .. ' [' .. table.concat(ids, ',') .. ']')
+        .. ' sk=' .. tostring(streetkingID) .. ' [' .. table.concat(ids, ',') .. ']')
     xyd.Backend.get():request(xyd.mid.MARCH_TO_MONSTER, msg)
+    sent = true
     local energy_after = math.max(0, tili - (need or 0))
     criminalPending = { x = x, y = y, energy = energy_after, at = Time.time }
     criminalLastSentAt = Time.time
@@ -1313,6 +1322,7 @@ local function sendFormationAttack(x, y, monsterID, fid)
     log('STATUS: criminal march sent (formation 1)')
   end)
   if not ok then log('ATK-F1 error: ' .. tostring(err)) end
+  return sent
 end
 
 local ATTACK_SCAN_AREAS = {
@@ -3833,6 +3843,253 @@ function vipActive()   -- глобальная: активен ли VIP
   return endT > now
 end
 
+-- Владыка улиц (Street King / RadarTask), отдельный режим криминала.
+STREETKING_STATE = STREETKING_STATE or { sent = 0, pending = {} }
+function STREETKING_RESET()
+  local s = STREETKING_STATE
+  s.sent = 0
+  s.startedAt = nil
+  s.claimAt = nil
+  s.infoAt = nil
+  s.pending = {}
+end
+
+function doStreetKingTick(st)
+  if not gameReady() then return end
+  local rm = xyd.ModelManager.get():loadModel(xyd.ModelType.RADAR_TASK)
+  if not rm then
+    saveStatus('criminal', false, 'Владыка улиц: модель заданий недоступна', 'error')
+    return
+  end
+  local state = STREETKING_STATE
+  state.pending = state.pending or {}
+  local now = xyd.getServerTime()
+  local nowT = Time.time
+  local level, exp = 0, 0
+  pcall(function()
+    level = tonumber(rm:getAuthorityLevel()) or 0
+    exp = tonumber(rm:getExp()) or 0
+  end)
+  local function pref()
+    return string.format('Владыка ур.%s (%s опыта)', tostring(level), tostring(exp))
+  end
+
+  local tasks = {}
+  pcall(function() tasks = rm:getAllTasks() or {} end)
+  if #tasks == 0 then
+    local requested = false
+    if (not state.infoAt) or (nowT - state.infoAt) > 20 then
+      state.infoAt = nowT
+      local ok = pcall(function() rm:checkRequest() end)
+      if not ok then
+        saveStatus('criminal', false, pref() .. ' · ошибка запроса заданий', 'error')
+        return
+      end
+      requested = true
+    end
+    saveStatus('criminal', true, pref() .. (requested and ' · загружаю задания' or ' · ожидаю задания'), 'running')
+    return
+  end
+
+  -- Сначала забираем награды за все завершённые задания.
+  local finished = {}
+  for _, ti in ipairs(tasks) do
+    local fin = false
+    pcall(function() fin = ti:isFinished() end)
+    if fin then finished[#finished + 1] = ti end
+  end
+  if #finished > 0 then
+    if state.claimAt and (nowT - state.claimAt) < 20 then
+      saveStatus('criminal', true,
+        string.format('%s · забираю награды (%d)', pref(), #finished), 'running')
+      return
+    end
+    local msg = messages_pb.street_king_get_task_reward_req()
+    for _, ti in ipairs(finished) do
+      local uid = 0
+      pcall(function() uid = tonumber(ti:getID()) or 0 end)
+      if uid ~= 0 then table.insert(msg.unique_ids, uid) end
+    end
+    if #msg.unique_ids == 0 then
+      saveStatus('criminal', false, pref() .. ' · не удалось определить готовые задания', 'error')
+      return
+    end
+    local ok, err = pcall(function()
+      xyd.Backend.get():request(xyd.mid.STREET_KING_GET_TASK_REWARD, msg)
+    end)
+    if not ok then
+      saveStatus('criminal', false, pref() .. ' · ошибка получения наград: ' .. tostring(err), 'error')
+      return
+    end
+    state.claimAt = nowT
+    log('STREETKING: claim ' .. tostring(#msg.unique_ids))
+    saveStatus('criminal', true,
+      string.format('%s · забираю награды (%d)', pref(), #msg.unique_ids), 'running')
+    return
+  end
+  state.claimAt = nil
+
+  local attackLimit = tonumber(st.criminal_attack_limit) or 0
+  if attackLimit > 0 and (state.sent or 0) >= attackLimit then
+    saveStatus('criminal', true, pref() .. string.format(' · лимит атак: %d', attackLimit), 'success')
+    return
+  end
+  if state.startedAt and (nowT - state.startedAt) > 360 then
+    saveStatus('criminal', true,
+      pref() .. string.format(' · лимит времени; атак: %d', state.sent or 0), 'success')
+    return
+  end
+
+  if not vipActive() then
+    saveStatus('criminal', false, pref() .. ' · ' .. T('status.criminal.vip'), 'error')
+    return
+  end
+
+  local mission = xyd.tables.radarTaskMission
+  local supported = { [0] = true, [1] = true, [2] = true, [3] = true, [5] = true }
+  local inProgress, unsupported = 0, 0
+  local cand1, candOther = nil, nil
+  for _, ti in ipairs(tasks) do
+    local fin = false
+    pcall(function() fin = ti:isFinished() end)
+    if not fin then
+      local tid, typ, mid = 0, 0, 0
+      pcall(function()
+        tid = tonumber(ti:getTaskID()) or 0
+        typ = tonumber(mission:getType(tid)) or 0
+        mid = tonumber(ti:getMonsterID()) or 0
+      end)
+      local x, y = 0, 0
+      pcall(function()
+        local p = ti:getPosition()
+        x = tonumber(p.x) or 0
+        y = tonumber(p.y) or 0
+      end)
+      if supported[typ] and mid > 0 then
+        local marching = false
+        pcall(function() marching = ti:isMarchingToTask() end)
+        local uid = 0
+        pcall(function() uid = tonumber(ti:getID()) or 0 end)
+        local pendingAt = state.pending[uid]
+        local pending = pendingAt and (nowT - pendingAt) < 60
+        if marching or pending then
+          inProgress = inProgress + 1
+        else
+          local rec = { ti = ti, uid = uid, tid = tid, typ = typ, mid = mid, x = x, y = y }
+          if typ == 1 and not cand1 then
+            cand1 = rec
+          elseif not candOther then
+            candOther = rec
+          end
+        end
+      else
+        unsupported = unsupported + 1
+      end
+    end
+  end
+  local cand = cand1 or candOther
+  if not cand then
+    if inProgress > 0 then
+      saveStatus('criminal', true,
+        pref() .. string.format(' · боевые задания уже в пути (%d)', inProgress), 'success')
+    elseif unsupported > 0 then
+      saveStatus('criminal', false,
+        pref() .. string.format(' · нет поддерживаемых боевых заданий (других типов: %d)', unsupported), 'error')
+    else
+      saveStatus('criminal', true, pref() .. ' · заданий нет', 'success')
+    end
+    return
+  end
+
+  local typeLabel = ''
+  local typeKey = 'missioncontent_type' .. tostring(cand.typ)
+  local okLbl, lbl = pcall(function() return __(typeKey) end)
+  if okLbl and lbl and tostring(lbl) ~= typeKey then typeLabel = tostring(lbl) end
+  if typeLabel == '' then typeLabel = 'Задание улицы' end
+  local taskLvl = 0
+  pcall(function() taskLvl = tonumber(mission:getLevel(cand.tid)) or 0 end)
+  local taskDesc = typeLabel
+  if taskLvl > 0 then taskDesc = taskDesc .. ' ур.' .. tostring(taskLvl) end
+
+  local free, used, limit = freeMarchLines()
+  free = tonumber(free) or 0
+  used = tonumber(used) or 0
+  limit = tonumber(limit) or 0
+  if free <= 0 then
+    local rem = tonumber(criminalRemain()) or 0
+    if rem > 0 and rem <= 180 then
+      saveStatus('criminal', true,
+        pref() .. ' · линии заняты (' .. tostring(used) .. '/' .. tostring(limit) .. ') · ждём ' .. fmtTime(rem),
+        'running')
+    else
+      saveStatus('criminal', true,
+        pref() .. ' · все линии заняты (' .. tostring(used) .. '/' .. tostring(limit) .. ') · пропуск',
+        'success')
+    end
+    return
+  end
+
+  local tili, need = 0, 0
+  pcall(function() tili = tonumber(playerModel():getTili()) or 0 end)
+  pcall(function() need = tonumber(xyd.tables.monster:getUsedPower(cand.mid)) or 0 end)
+  if need > 0 and tili < need then
+    if st.criminal_use_energy_items and tryUseEnergyItem() then
+      saveStatus('criminal', true,
+        pref() .. ' · энергии нет (' .. tostring(tili) .. '/' .. tostring(need) .. ') — пополняю предметом',
+        'running')
+    else
+      saveStatus('criminal', false,
+        pref() .. ' · нет энергии (' .. tostring(tili) .. '/' .. tostring(need) .. ')', 'error')
+    end
+    return
+  end
+
+  local form = tonumber(st.criminal_formation) or 0
+  if form > 0 and FORMATION_EMPTY[form] then form = 0 end
+  if form > 0 then
+    local _, total = 0, 0
+    pcall(function() _, total = buildFormationArmy(form) end)
+    if not total or total <= 0 then
+      if not formationWaitAt then formationWaitAt = Time.time end
+      if Time.time - formationWaitAt < 10 then
+        saveStatus('criminal', true, pref() .. ' · ждём формирования ' .. tostring(form), 'running')
+        return
+      end
+      FORMATION_EMPTY[form] = true
+      form = 0
+    else
+      formationWaitAt = nil
+    end
+  end
+  if form <= 0 then
+    local army = buildDefaultArmy()
+    if not army or #army == 0 then
+      saveStatus('criminal', false, pref() .. ' · нет свободных войск', 'error')
+      return
+    end
+  end
+
+  state.pending[cand.uid] = nowT
+  local sent
+  if form > 0 then
+    sent = sendFormationAttack(cand.x, cand.y, cand.mid, form, cand.uid)
+  else
+    sent = sendDefaultAttack(cand.x, cand.y, cand.mid, cand.uid)
+  end
+  if not sent then
+    state.pending[cand.uid] = nil
+    saveStatus('criminal', false, pref() .. ' · не удалось отправить атаку на «' .. taskDesc .. '»', 'error')
+    return
+  end
+  state.sent = (state.sent or 0) + 1
+  if not state.startedAt then state.startedAt = nowT end
+  log('STREETKING: attack uid=' .. tostring(cand.uid) .. ' task=' .. tostring(cand.tid)
+      .. ' type=' .. tostring(cand.typ) .. ' monster=' .. tostring(cand.mid)
+      .. ' x=' .. tostring(cand.x) .. ' y=' .. tostring(cand.y))
+  saveStatus('criminal', true,
+    pref() .. ' · «' .. taskDesc .. '» · атака запущена', 'running')
+end
+
 -- Тик: криминал
 local function doCriminalTick(st)
   -- все функции работают только при включённом боте (файл bot_on)
@@ -3845,6 +4102,9 @@ local function doCriminalTick(st)
     criminalDone = false    -- ????? ??? ?????????? ???????
     criminalStartedAt = nil
     return
+  end
+  if (st.criminal_mode or "street") == "king" then
+    return doStreetKingTick(st)
   end
   if criminalDone then criminalStartedAt = nil; return end
   if not gameReady() then return end
@@ -4849,7 +5109,6 @@ GARDEN_LIST = GARDEN_LIST or {}
 GARDEN_BUY_TIMES = GARDEN_BUY_TIMES or {}
 GARDEN_BUY_NUM = GARDEN_BUY_NUM or 10
 GARDEN_SELL_PENDING = nil
-GARDEN_WAIT = GARDEN_WAIT or 0
 GARDEN_INFO_AT = GARDEN_INFO_AT or 0
 GARDEN_DENIED = GARDEN_DENIED or {}
 GARDEN_DONE = GARDEN_DONE or {}
@@ -5684,22 +5943,8 @@ end
 function gardenFinish(nowSrv)
   nowSrv = nowSrv or Time.time
   local parts = { gardenStatusText(GARDEN_STATS) }
-  local nearest = nil
-  for _, it in ipairs(GARDEN_LIST) do
-    if (it.end_time or 0) > nowSrv then
-      if not nearest or it.end_time < nearest then nearest = it.end_time end
-    end
-  end
   if GARDEN_STEAL_LIMIT then
     table.insert(parts, T('status.plantation.steal_limit_line', GARDEN_STOLEN))
-  end
-  if nearest then
-    local left = nearest - nowSrv
-    if left <= 120 then
-      table.insert(parts, T('status.plantation.ripening', fmtTime(left)))
-    else
-      table.insert(parts, T('status.plantation.skip_ripe', fmtTime(left)))
-    end
   end
   local ph = 'success'
   if GARDEN_STATS.err then
@@ -5746,16 +5991,8 @@ function doPlantationTick(st)
     return
   end
 
-  -- 3) ждём созревания (<= 2 мин)
-  if GARDEN_WAIT > 0 and nowSrv < GARDEN_WAIT then
-    saveStatus('plantation', true,
-      T('status.plantation.ripening', fmtTime(GARDEN_WAIT - nowSrv)), 'running')
-    return
-  end
-  GARDEN_WAIT = 0
-
-  -- 4) сбор
-  local harvested, nearest = 0, nil
+  -- 3) сбор (без ожидания созревания)
+  local harvested = 0
   for _, it in ipairs(GARDEN_LIST) do
     local et = tonumber(it.end_time) or 0
     local left = et - nowSrv
@@ -5783,8 +6020,6 @@ function doPlantationTick(st)
         if not dupH then table.insert(GARDEN_STATS.harv, nm) end
         it.end_time = 0
         harvested = harvested + 1
-      elseif left <= 120 then
-        if not nearest or et < nearest then nearest = et end
       end
     end
   end
@@ -5793,13 +6028,7 @@ function doPlantationTick(st)
     saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
     gardenRequestInfo()
   end
-  if nearest then
-    GARDEN_WAIT = nearest
-    saveStatus('plantation', true, T('status.plantation.ripening', fmtTime(nearest - nowSrv)), 'running')
-    return
-  end
-
-  -- 5) посадка (сначала счастливое, потом остальные)
+  -- 4) посадка (сначала счастливое, потом остальные)
   local occupied = {}
   for _, it in ipairs(GARDEN_LIST) do
     if (tonumber(it.end_time) or 0) > nowSrv then
@@ -6680,6 +6909,22 @@ do
   end
 end
 local BUI_RES_ORDER = {401, 402, 403, 404, 407, 408, 412, 417}
+-- Числовые значения ResourceType: 1 дерево, 2 еда, 3 железо, 4 мифрил.
+-- Не обращаемся к xyd.ResourceType на верхнем уровне: при загрузке menu.lua
+-- этот глобал ещё может быть не инициализирован.
+local BUI_RESOURCE_TYPES = {
+  { rt = 1, name = "дерево" },
+  { rt = 2, name = "еда" },
+  { rt = 3, name = "железо" },
+  { rt = 4, name = "мифрил" },
+}
+-- наборы ресурсов: 21050017..21050020 (1..4 уровень)
+local BUI_RESOURCE_BUNDLES = {
+  { id = 21050017, amounts = { [1] = 1000, [2] = 1000 } },
+  { id = 21050018, amounts = { [1] = 2800, [2] = 2800, [3] = 400 } },
+  { id = 21050019, amounts = { [1] = 6100, [2] = 6100, [3] = 500, [4] = 200 } },
+  { id = 21050020, amounts = { [1] = 30500, [2] = 30500, [3] = 2500, [4] = 1000 } },
+}
 local BUI_LAST_TICK = 0
 local BUI_SECOND_TRY = 0
 local BUI_NO_ITEM_LOGGED = false
@@ -6687,6 +6932,7 @@ local BUI_STATUS_SENT = {}
 local BUI_STATUS_AT = {}
 local BUI_STARTED = {}
 local BUI_PENDING = {}
+local BUI_RESOURCE_WAIT = nil
 local BUI_LAST_ERROR = ""
 local BUI_DONE_LOGGED = false
 local BUI_LAST_LOG = 0
@@ -6785,13 +7031,48 @@ local function bui_target_level(bm, tbl, st)
 end
 
 local function bui_dep_order(bm, tbl, targets, targetLevel)
-  local cur = {}
+  local cur, villaRid = {}, nil
   for _, info in pairs(bm:getAllBuildingInfos() or {}) do
     local rid = info:getRealTableID()
     local c, l = 0, 0
     pcall(function() c = tbl:getCategory(rid) end)
     l = bui_level(tbl, rid)
     if c > 0 and l > (cur[c] or 0) then cur[c] = l end
+    if c == 101 then villaRid = rid end
+  end
+
+  -- Приоритет 1: то, что нужно именно для следующей прокачки Виллы.
+  -- Приоритет 2: сама Вилла. Приоритет 3: остальные будущие требования
+  -- Виллы. Приоритет 4: прочие зависимости всех остальных зданий.
+  local urgent, villaFuture = {}, {}
+  local function mark_reqs(set, id)
+    local ok, req = pcall(function() return tbl:getRequireBuilding(id) end)
+    if ok and req then
+      for _, rr in ipairs(req) do
+        if type(rr) == "number" and rr > 0 then
+          local c, l = 0, 0
+          pcall(function() c = tbl:getCategory(rr) end)
+          pcall(function() l = tbl:getLevel(rr) end)
+          if c > 0 and l > 0 and (cur[c] or 0) < l then set[c] = true end
+        end
+      end
+    end
+  end
+  if villaRid then
+    local vnext = tbl:getNextBuilding(villaRid)
+    if vnext and (cur[101] or 0) < targetLevel then mark_reqs(urgent, vnext) end
+    local ids = nil
+    pcall(function() ids = tbl:getCategoryIDs(101) end)
+    local byLvl = {}
+    for _, id in ipairs(ids or {}) do
+      local lv = bui_level(tbl, id)
+      if lv > 0 then byLvl[lv] = id end
+    end
+    for lv = (cur[101] or 0) + 1, targetLevel do
+      local id = byLvl[lv]
+      if not id then break end
+      mark_reqs(villaFuture, id)
+    end
   end
 
   local needed = {}
@@ -6825,12 +7106,25 @@ local function bui_dep_order(bm, tbl, targets, targetLevel)
     end
   end
 
-  local dep, rest = {}, {}
+  local urgentList, villaList, futureList, dep, rest = {}, {}, {}, {}, {}
   for _, cat in ipairs(targets or {}) do
-    if needed[cat] then dep[#dep + 1] = cat else rest[#rest + 1] = cat end
+    if urgent[cat] then
+      urgentList[#urgentList + 1] = cat
+    elseif cat == 101 then
+      villaList[#villaList + 1] = cat
+    elseif villaFuture[cat] then
+      futureList[#futureList + 1] = cat
+    elseif needed[cat] then
+      dep[#dep + 1] = cat
+    else
+      rest[#rest + 1] = cat
+    end
   end
-  for _, cat in ipairs(rest) do dep[#dep + 1] = cat end
-  return dep
+  local out = {}
+  for _, list in ipairs({ urgentList, villaList, futureList, dep, rest }) do
+    for _, cat in ipairs(list) do out[#out + 1] = cat end
+  end
+  return out
 end
 
 local function bui_target_infos(bm, tbl, targets)
@@ -6909,21 +7203,19 @@ local function bui_requirements_met(bm, tbl, nextID)
   return true
 end
 
+local function bui_need(pm, tbl, nextID, rt)
+  local need, have = 0, 0
+  -- getResourceByKey возвращает 2 значения; скобки важны, иначе второй
+  -- результат уходит в tonumber как основание системы счисления и даёт 0
+  pcall(function() need = tonumber((tbl:getResourceByKey(nextID, rt))) or 0 end)
+  pcall(function() have = tonumber((pm:getResourceByKey(rt))) or 0 end)
+  return need, have
+end
+
 local function bui_afford(pm, tbl, nextID)
-  local types = {
-    xyd.ResourceType.WOOD,
-    xyd.ResourceType.FOOD,
-    xyd.ResourceType.IRON,
-    xyd.ResourceType.MITHRIL,
-  }
-  for _, rt in ipairs(types) do
-    local need = 0
-    local okN = pcall(function() need = tonumber(tbl:getResourceByKey(nextID, rt)) or 0 end)
-    if okN and need > 0 then
-      local have = 0
-      pcall(function() have = tonumber(pm:getResourceByKey(rt)) or 0 end)
-      if have < need then return false, rt, need, have end
-    end
+  for _, spec in ipairs(BUI_RESOURCE_TYPES) do
+    local need, have = bui_need(pm, tbl, nextID, spec.rt)
+    if need > 0 and have < need then return false, spec.rt, need, have end
   end
   return true
 end
@@ -6954,29 +7246,125 @@ local function bui_free_no_fake(id)
   return ok, err
 end
 
-local function bui_use_resources(pm)
+local function bui_resource_items_by_type(pm, deficits)
   local bp = pm:getBackpack()
-  local wood, food = 0, 0
-  pcall(function() wood = tonumber(pm:getResourceByKey(xyd.ResourceType.WOOD)) or 0 end)
-  pcall(function() food = tonumber(pm:getResourceByKey(xyd.ResourceType.FOOD)) or 0 end)
-  if wood < 8000 then
-    local id = nil
-    if bp:getItemNum(21000006) and bp:getItemNum(21000006) > 0 then id = 21000006
-    elseif bp:getItemNum(21050017) and bp:getItemNum(21050017) > 0 then id = 21050017 end
-    if id then
-      local ok = pcall(function() xyd.ItemScene.get():useItem(id, 1) end)
-      log('BUILDING: resource_item wood id=' .. tostring(id) .. ' ok=' .. tostring(ok))
+  local byRes = {}
+  local it = xyd.tables.item
+  for _, v in ipairs(bp:getItems() or {}) do
+    local id = tonumber(v.itemID) or 0
+    local num = tonumber(v.itemNum) or 0
+    if id > 0 and num > 0 then
+      local typ, p1, amt = 0, nil, 0
+      pcall(function()
+        typ = it:getType(id)
+        p1 = it:getPara1(id)
+        amt = tonumber((it:getPara2(id))) or 0
+      end)
+      local rt = p1 and xyd.ITEM_RESOURCE_TO_RES_TYPE[p1]
+      if typ == xyd.ItemType.RESOURCE and rt and deficits[rt] and amt > 0 then
+        byRes[rt] = byRes[rt] or {}
+        byRes[rt][#byRes[rt] + 1] = { id = id, num = num, amount = amt }
+      end
     end
   end
-  if food < 8000 then
-    local id = nil
-    if bp:getItemNum(21000036) and bp:getItemNum(21000036) > 0 then id = 21000036
-    elseif bp:getItemNum(21050017) and bp:getItemNum(21050017) > 0 then id = 21050017 end
-    if id then
-      local ok = pcall(function() xyd.ItemScene.get():useItem(id, 1) end)
-      log('BUILDING: resource_item food id=' .. tostring(id) .. ' ok=' .. tostring(ok))
+  for _, arr in pairs(byRes) do
+    table.sort(arr, function(a, b) return a.amount < b.amount end)
+  end
+  return byRes, bp
+end
+
+-- Покрывает нехватку ресурсов предметами из сумки. Если инвентаря не хватает
+-- на покрытие всей нехватки, предметы не расходуются (all-or-nothing).
+local function bui_cover_resource_needs(pm, needs, tag)
+  local deficits, any = {}, false
+  for _, spec in ipairs(BUI_RESOURCE_TYPES) do
+    local rt = spec.rt
+    local need = tonumber(needs and needs[rt]) or 0
+    if need > 0 then
+      local have = 0
+      pcall(function() have = tonumber((pm:getResourceByKey(rt))) or 0 end)
+      if have < need then
+        deficits[rt] = need - have
+        any = true
+      end
     end
   end
+  if not any then return false end
+
+  local rem = {}
+  for rt, d in pairs(deficits) do rem[rt] = d end
+  local byRes, bp = bui_resource_items_by_type(pm, deficits)
+  local plan = {}
+  local function add(id, n) plan[id] = (plan[id] or 0) + n end
+
+  for _, spec in ipairs(BUI_RESOURCE_TYPES) do
+    local rt = spec.rt
+    local d = rem[rt] or 0
+    if d > 0 then
+      for _, it in ipairs(byRes[rt] or {}) do
+        if d <= 0 then break end
+        local n = math.ceil(d / it.amount)
+        if n > it.num then n = it.num end
+        if n > 0 then
+          add(it.id, n)
+          d = d - n * it.amount
+        end
+      end
+      rem[rt] = d
+    end
+  end
+
+  local anyRem = false
+  for _, d in pairs(rem) do if d > 0 then anyRem = true end end
+  if anyRem then
+    for _, b in ipairs(BUI_RESOURCE_BUNDLES) do
+      local avail = tonumber((bp:getItemNum(b.id))) or 0
+      local needIt = false
+      for rt, amt in pairs(b.amounts) do
+        if amt > 0 and (rem[rt] or 0) > 0 then needIt = true end
+      end
+      if needIt and avail > 0 then
+        local useN = 0
+        for rt, amt in pairs(b.amounts) do
+          if amt > 0 and (rem[rt] or 0) > 0 then
+            useN = math.max(useN, math.ceil(rem[rt] / amt))
+          end
+        end
+        if useN > avail then useN = avail end
+        if useN > 0 then
+          add(b.id, useN)
+          for rt, amt in pairs(b.amounts) do
+            if amt > 0 and (rem[rt] or 0) > 0 then
+              rem[rt] = rem[rt] - useN * amt
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if next(plan) == nil then return false end
+  for _, d in pairs(rem) do
+    if d > 0 then return false end
+  end
+
+  local okAll = true
+  for id, n in pairs(plan) do
+    local ok, err = pcall(function() xyd.ItemScene.get():useItem(id, n) end)
+    log((tag or 'MOD') .. ': resource_item id=' .. tostring(id) .. ' num=' .. tostring(n) ..
+      ' ok=' .. tostring(ok) .. ' err=' .. tostring(err))
+    if not ok then okAll = false end
+  end
+  return okAll
+end
+
+local function bui_use_resources_for(pm, tbl, nextID)
+  local needs = {}
+  for _, spec in ipairs(BUI_RESOURCE_TYPES) do
+    local need = bui_need(pm, tbl, nextID, spec.rt)
+    if need > 0 then needs[spec.rt] = need end
+  end
+  return bui_cover_resource_needs(pm, needs, 'BUILDING')
 end
 
 local function bui_try_second_builder(pm, st, nowSrv)
@@ -7024,20 +7412,12 @@ end
 
 local function bui_missing_resources(pm, tbl, nextID)
   local parts = {}
-  local function add(rt, nm)
-    local need, have = 0, 0
-    pcall(function() need = tonumber(tbl:getResourceByKey(nextID, rt)) or 0 end)
-    if need > 0 then
-      pcall(function() have = tonumber(pm:getResourceByKey(rt)) or 0 end)
-      if have < need then
-        parts[#parts + 1] = nm .. " " .. tostring(math.floor(have)) .. "/" .. tostring(math.floor(need))
-      end
+  for _, spec in ipairs(BUI_RESOURCE_TYPES) do
+    local need, have = bui_need(pm, tbl, nextID, spec.rt)
+    if need > 0 and have < need then
+      parts[#parts + 1] = spec.name .. " " .. tostring(math.floor(have)) .. "/" .. tostring(math.floor(need))
     end
   end
-  add(xyd.ResourceType.WOOD, "дерево")
-  add(xyd.ResourceType.FOOD, "еда")
-  add(xyd.ResourceType.IRON, "железо")
-  add(xyd.ResourceType.MITHRIL, "мифрил")
   if #parts > 0 then return table.concat(parts, ", ") end
   return nil
 end
@@ -7093,6 +7473,9 @@ local function bui_worker_hired(pm, i)
 end
 
 local function bui_compute_statuses(pm, bm, tbl, targetInfos, targetLevel, st, nowSrv)
+  if BUI_RESOURCE_WAIT and (nowSrv - (BUI_RESOURCE_WAIT.at or 0)) > 20 then
+    BUI_RESOURCE_WAIT = nil
+  end
   local done = #targetInfos > 0
   local pending = {}
   for _, ent in ipairs(targetInfos) do
@@ -7194,12 +7577,20 @@ local function bui_compute_statuses(pm, bm, tbl, targetInfos, targetLevel, st, n
              text = "Неизвестная ошибка: не удалось запустить строительство " .. nm }
   end
 
+  local resWaitShown = false
+
   local function idle_row(worker)
     if not done and pendingStartIdx < #pendingStarts and bui_worker_hired(pm, worker) then
       pendingStartIdx = pendingStartIdx + 1
       local p = pendingStarts[pendingStartIdx]
       return { ok = true, state = "success",
                text = "Запущена постройка: " .. p.name .. " · ур. " .. tostring(p.lvl) }
+    end
+    if not done and not resWaitShown and BUI_RESOURCE_WAIT and
+       bui_worker_hired(pm, worker) then
+      resWaitShown = true
+      return { ok = true, state = "running",
+               text = "Пополняю ресурсы: " .. tostring(BUI_RESOURCE_WAIT.text or "ожидание") }
     end
     if not done and worker == 2 and st and st.building_second_builder == true then
       local hired = bui_worker_hired(pm, 2)
@@ -7296,7 +7687,6 @@ local function doBuildingTick(st)
     end
   end
 
-  bui_use_resources(pm)
   local freeCount = bui_count_free_workers(pm, bm)
   if nowT - (BUI_LAST_LOG or 0) >= 60 then
     BUI_LAST_LOG = nowT
@@ -7325,6 +7715,7 @@ local function doBuildingTick(st)
               if ok then
                 freeCount = freeCount - 1
                 changed = true
+                BUI_RESOURCE_WAIT = nil
                 BUI_STARTED[info:getID()] = nowSrv
                 BUI_PENDING[#BUI_PENDING + 1] = {
                   id = info:getID(),
@@ -7336,6 +7727,18 @@ local function doBuildingTick(st)
                 BUI_LAST_ERROR = tostring(err or "")
               end
             else
+              if BUI_RESOURCE_WAIT and (nowSrv - (BUI_RESOURCE_WAIT.at or 0)) <= 20 then
+                -- уже отправили активацию предметов, ждём обновления ресурсов
+                break
+              end
+              local missText = bui_missing_resources(pm, tbl, nextID)
+              if bui_use_resources_for(pm, tbl, nextID) then
+                BUI_RESOURCE_WAIT = { at = nowSrv, text = missText or "ресурсы" }
+                log('BUILDING: resource_wait cat=' .. tostring(ent.cat) ..
+                  ' missing=' .. tostring(missText))
+                break
+              end
+              BUI_RESOURCE_WAIT = nil
               log('BUILDING: WAIT_RESOURCE cat=' .. tostring(ent.cat) .. ' res=' .. tostring(rt) ..
                 ' have=' .. tostring(have) .. ' need=' .. tostring(need))
             end
@@ -7382,7 +7785,356 @@ end
 return {
   tick = doBuildingTick,
   off = function() BUI_LAST_TICK = 0 end,
+  cover_resources = bui_cover_resource_needs,
 }
+end)()
+
+
+MOD_INVEST_AUTO = (function()
+  local INV_LAST_TICK = 0
+  local INV_RES_WAIT = nil
+  local INV_RES_SPECS = {
+    { rt = 1, name = "дерево" },
+    { rt = 2, name = "еда" },
+    { rt = 3, name = "железо" },
+    { rt = 4, name = "мифрил" },
+  }
+
+  local function inv_fmt(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    local h = math.floor(sec / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    local s = sec % 60
+    if h > 0 then return string.format("%d:%02d:%02d", h, m, s) end
+    return string.format("%d:%02d", m, s)
+  end
+
+  local function inv_localize(v, fallback)
+    local s = tostring(v or "")
+    if s == "" then return fallback end
+    local ok, translated = pcall(function() return __(s) end)
+    if ok and translated and tostring(translated) ~= "" then return tostring(translated) end
+    return s
+  end
+
+  local function inv_tech_name(tech, id)
+    local name = ""
+    pcall(function()
+      local cat = tech:getCategory(id)
+      name = inv_localize(tech:getName(cat), "технология")
+    end)
+    if name == "" then name = "технология" end
+    return name
+  end
+
+  local function inv_cat_name(tech, cat)
+    local name = ""
+    pcall(function() name = inv_localize(tech:getName(cat), "технология") end)
+    if name == "" then name = "технология" end
+    return name
+  end
+
+  local function inv_type_label(ftype)
+    return inv_localize("TECH_FUNC_TYPE_" .. tostring(ftype), "категория " .. tostring(ftype))
+  end
+
+  local function inv_res_value(pm, rt)
+    local v = 0
+    pcall(function() v = tonumber((pm:getResourceByKey(rt))) or 0 end)
+    return v
+  end
+
+  local function inv_cat_level(bm, tbl, cat)
+    local max = 0
+    for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+      local rid = info:getRealTableID()
+      local c = 0
+      pcall(function() c = tbl:getCategory(rid) end)
+      if c == cat then
+        local lv = 0
+        pcall(function() lv = tonumber(tbl:getLevel(rid)) or 0 end)
+        if lv > max then max = lv end
+      end
+    end
+    return max
+  end
+
+  local function inv_academies(bm, tbl)
+    local list = {}
+    for _, info in pairs(bm:getAllBuildingInfos() or {}) do
+      local rid = info:getRealTableID()
+      local c = 0
+      pcall(function() c = tbl:getCategory(rid) end)
+      if c == 104 or c == 414 then
+        list[#list + 1] = { info = info, cat = c }
+      end
+    end
+    table.sort(list, function(a, b) return a.cat < b.cat end)
+    return list
+  end
+
+  local function inv_active(acads, tech, nowSrv)
+    local best = nil
+    for _, a in ipairs(acads) do
+      local sid, endT = 0, 0
+      pcall(function()
+        sid = tonumber(a.info:getStudyID()) or 0
+        endT = tonumber(a.info:getEndTime()) or 0
+      end)
+      if sid > 0 then
+        local remain = endT - nowSrv
+        local cat = tech:getCategory(sid)
+        local rec = {
+          sid = sid,
+          cat = cat,
+          name = inv_tech_name(tech, sid),
+          remain = remain,
+          endT = endT,
+          acad = a,
+        }
+        if not best or rec.remain > best.remain then best = rec end
+      end
+    end
+    return best
+  end
+
+  local function inv_categories(tech, ftype)
+    local ok, cats = pcall(function() return tech:getAllCategoriesByType(ftype) end)
+    if not ok or not cats then return {} end
+    local ok2, visible = pcall(function() return xyd.checkCanShowTech(cats) end)
+    if ok2 and visible then cats = visible end
+    return cats
+  end
+
+  local function inv_building_reason(bm, tbl, tech, nextID)
+    local reqB = nil
+    pcall(function() reqB = tech:getRequireBuildingID(nextID) end)
+    if not reqB then return nil end
+    local c, needLv, name = 0, 0, ""
+    pcall(function()
+      c = tbl:getCategory(reqB)
+      needLv = tonumber(tbl:getLevel(reqB)) or 0
+      name = inv_localize(tbl:getName(reqB), "здание")
+    end)
+    local have = inv_cat_level(bm, tbl, c)
+    if have < needLv then
+      return string.format("Недостаточный уровень здания: для %s нужен %s ур. %s (сейчас %s)",
+        inv_tech_name(tech, nextID), name, tostring(needLv), tostring(have))
+    end
+    return nil
+  end
+
+  local function inv_tech_reason(tm, tech, nextID)
+    local reqs = nil
+    pcall(function() reqs = tech:getRequireTechIDs(nextID) end)
+    for _, rid in ipairs(reqs or {}) do
+      local c, lv = 0, 0
+      pcall(function()
+        c = tech:getCategory(rid)
+        lv = tonumber(tech:getLevel(rid)) or 0
+      end)
+      if c > 0 and (tm:getTechLevel(c) or 0) < lv then
+        return string.format("Не выполнены условия: для %s нужен %s ур. %s",
+          inv_tech_name(tech, nextID), inv_cat_name(tech, c), tostring(lv))
+      end
+    end
+    return nil
+  end
+
+  local function inv_select_tech(tm, tech, bm, tbl, ftype)
+    local cats = inv_categories(tech, ftype)
+    local firstBlocked = nil
+    for _, cate in ipairs(cats) do
+      local lv = tonumber(tm:getTechLevel(cate)) or 0
+      local maxLv = tonumber(tech:getMaxLevelByCategory(cate)) or 0
+      local nextID = tech:getIDByCategoryAndLevel(cate, lv + 1)
+      if nextID and lv < maxLv then
+        local possible = false
+        pcall(function() possible = tm:isNextTechPossible(cate, lv, false) end)
+        local cand = {
+          cat = cate,
+          lvl = lv,
+          nextID = nextID,
+          name = inv_cat_name(tech, cate),
+          maxLv = maxLv,
+        }
+        if possible then return cand, nil, #cats end
+        if not firstBlocked then firstBlocked = cand end
+      end
+    end
+    return nil, firstBlocked, #cats
+  end
+
+  local function inv_extra_reason(pm, tech, nextID)
+    local items = nil
+    pcall(function() items = tech:getExtraItem(nextID) or {} end)
+    local bp = pm:getBackpack()
+    local parts = {}
+    for _, it in ipairs(items or {}) do
+      local id = tonumber(it.itemID or it[1]) or 0
+      local need = tonumber(it.itemNum or it[2]) or 0
+      if id > 0 and need > 0 then
+        local have = 0
+        pcall(function() have = tonumber((bp:getItemNum(id))) or 0 end)
+        if have < need then
+          local name = "предмет"
+          pcall(function() name = inv_localize(xyd.tables.item:getName(id), "предмет") end)
+          parts[#parts + 1] = name .. " " .. tostring(have) .. "/" .. tostring(need)
+        end
+      end
+    end
+    if #parts > 0 then return table.concat(parts, ", ") end
+    return nil
+  end
+
+  local function inv_resource_info(pm, tech, nextID)
+    local needs = {}
+    pcall(function() needs = tech:getNeedResources(nextID) or {} end)
+    local parts = {}
+    for _, spec in ipairs(INV_RES_SPECS) do
+      local need = tonumber(needs[spec.rt]) or 0
+      if need > 0 then
+        local have = inv_res_value(pm, spec.rt)
+        if have < need then
+          parts[#parts + 1] = spec.name .. " " .. tostring(math.floor(have)) ..
+            "/" .. tostring(math.floor(need))
+        end
+      end
+    end
+    if #parts > 0 then return needs, table.concat(parts, ", ") end
+    return needs, nil
+  end
+
+  local function inv_find_free_academy(acads, nowSrv)
+    for _, a in ipairs(acads) do
+      local st, sid = nil, 0
+      pcall(function()
+        st = a.info:getStatus()
+        sid = tonumber(a.info:getStudyID()) or 0
+      end)
+      if st == xyd.CityBuildingStatus.FREE and sid == 0 then return a end
+    end
+    return nil
+  end
+
+  local function inv_tick(st)
+    if not (st and st.investment == true) then return end
+    if not gameReady() then return end
+    local nowT = Time.time
+    if nowT - (INV_LAST_TICK or 0) < 1 then return end
+    INV_LAST_TICK = nowT
+
+    local nowSrv = xyd.getServerTime()
+    local ftype = tonumber(st.investment_type) or 2
+    if ftype == 1 then
+      local ok, newGuide = pcall(function() return xyd.GuideManagers.get():isNewSixthGuide() end)
+      if ok and newGuide then ftype = 201 end
+    end
+    local typeLabel = inv_type_label(ftype)
+    local pm = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_PLAYER)
+    local bm = xyd.ModelManager.get():loadModel(xyd.ModelType.BUILDING)
+    local tm = xyd.ModelManager.get():loadModel(xyd.ModelType.TECH)
+    local tech = xyd.tables.tech
+    local tbl = xyd.tables.buildings
+    if not pm or not bm or not tm or not tech or not tbl then return end
+
+    local acads = inv_academies(bm, tbl)
+    local active = inv_active(acads, tech, nowSrv)
+    if active then
+      INV_RES_WAIT = nil
+      if active.remain <= 120 then
+        saveStatus('investment', true,
+          "Ожидание окончания инвестирования: " .. active.name ..
+          " · осталось " .. inv_fmt(active.remain), "waiting")
+      else
+        saveStatus('investment', true,
+          "Идёт инвестирование: " .. active.name ..
+          " · осталось " .. inv_fmt(active.remain), "success")
+      end
+      return
+    end
+
+    local freeAcad = inv_find_free_academy(acads, nowSrv)
+    if not freeAcad then
+      INV_RES_WAIT = nil
+      saveStatus('investment', false, "Центр инвестиций недоступен для инвестирования", "error")
+      return
+    end
+
+    local cand, blocked, catCount = inv_select_tech(tm, tech, bm, tbl, ftype)
+    if not cand then
+      if not blocked then
+        if catCount == 0 then
+          saveStatus('investment', false,
+            "Нет доступных исследований в категории «" .. typeLabel .. "»", "error")
+        else
+          saveStatus('investment', true,
+            "Все инвестиции в категории «" .. typeLabel .. "» завершены", "success")
+        end
+        return
+      end
+      local reason = inv_building_reason(bm, tbl, tech, blocked.nextID) or
+        inv_tech_reason(tm, tech, blocked.nextID) or
+        ("Не выполнены условия для " .. tostring(blocked.name))
+      saveStatus('investment', false, reason, "error")
+      return
+    end
+
+    local buildReason = inv_building_reason(bm, tbl, tech, cand.nextID)
+    if buildReason then
+      saveStatus('investment', false, buildReason, "error")
+      return
+    end
+    local techReason = inv_tech_reason(tm, tech, cand.nextID)
+    if techReason then
+      saveStatus('investment', false, techReason, "error")
+      return
+    end
+
+    local extra = inv_extra_reason(pm, tech, cand.nextID)
+    if extra then
+      saveStatus('investment', false, "Не хватает предметов: " .. extra, "error")
+      return
+    end
+
+    local needs, missing = inv_resource_info(pm, tech, cand.nextID)
+    if missing then
+      if INV_RES_WAIT and (nowSrv - (INV_RES_WAIT.at or 0)) <= 20 then
+        saveStatus('investment', true, "Пополняю ресурсы: " .. tostring(INV_RES_WAIT.text), "running")
+        return
+      end
+      if MOD_BUILDING_AUTO and MOD_BUILDING_AUTO.cover_resources and
+         MOD_BUILDING_AUTO.cover_resources(pm, needs, 'INVEST') then
+        INV_RES_WAIT = { at = nowSrv, text = missing }
+        saveStatus('investment', true, "Пополняю ресурсы: " .. missing, "running")
+        return
+      end
+      INV_RES_WAIT = nil
+      saveStatus('investment', false,
+        "Не хватает ресурсов: " .. cand.name .. " — " .. missing, "error")
+      return
+    end
+    INV_RES_WAIT = nil
+
+    local msg = messages_pb.start_research()
+    msg.building_id = freeAcad.info:getID()
+    msg.tech_id = cand.nextID
+    local ok, err = pcall(function()
+      xyd.Backend.get():request(xyd.mid.START_RESEARCH, msg)
+    end)
+    if not ok then
+      saveStatus('investment', false,
+        "Не удалось запустить инвестицию: " .. tostring(err), "error")
+      return
+    end
+    log('INVEST: start cat=' .. tostring(cand.cat) .. ' tech=' .. tostring(cand.nextID) ..
+      ' from=' .. tostring(cand.lvl) .. ' building=' .. tostring(freeAcad.info:getID()))
+    saveStatus('investment', true,
+      "Запущена инвестиция: " .. cand.name .. " · ур. " .. tostring(cand.lvl + 1) ..
+      " (" .. typeLabel .. ")", "success")
+  end
+
+  return { tick = inv_tick }
 end)()
 
 local function update()
@@ -7883,6 +8635,7 @@ local function update()
         pcall(function()
           if MOD_BUILDING_AUTO and MOD_BUILDING_AUTO.off then MOD_BUILDING_AUTO.off() end
         end)
+        pcall(function() if STREETKING_RESET then STREETKING_RESET() end end)
         -- очищаем и файл статусов, чтобы морда не показывала старые
         if not BOT_STATUS_CLEARED then
           BOT_STATUS_CLEARED = true
@@ -7906,6 +8659,7 @@ local function update()
         criminalModePrev = st and st.criminal_mode
         criminalDone = false
         FORMATION_EMPTY = {}
+        pcall(function() if STREETKING_RESET then STREETKING_RESET() end end)
         log('CRIMINAL: settings changed, reset')
       end
       if botOn then
@@ -7939,6 +8693,8 @@ local function update()
         pcall(doTrainTick, st)
         -- автостройка зданий
         pcall(MOD_BUILDING_AUTO.tick, st)
+        -- инвестиции (исследования Центра инвестиций)
+        pcall(MOD_INVEST_AUTO.tick, st)
         -- усиления производства
         local okB, errB = pcall(doBuffsTick, st)
         if not okB then log('BUFFS ERR: ' .. tostring(errB)) end
