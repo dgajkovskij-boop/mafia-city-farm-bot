@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true, building = true, buildi
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true, misc = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true, misc = true, street_fight = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -385,7 +385,11 @@ local function readSettings()
            active_skills = pick("active_skills"),
            active_skills_list = (text:match('"active_skills_list"%s*:%s*"([%d,]*)"') or ''),
   carmod_lottery = pick("carmod_lottery"),
-           boost_chips = pick("boost_chips"), boost_civi = pick("boost_civi") }
+           boost_chips = pick("boost_chips"), boost_civi = pick("boost_civi"),
+           temporary_events = pick("temporary_events"),
+           street_fight = pick("street_fight"),
+           street_fight_auto = pick("street_fight_auto"),
+           street_fight_attack_weaker = pick("street_fight_attack_weaker") }
 end
 
 local STATUS_FLAG = "/sdcard/Android/data/com.yottagames.hdfy/files/mod_status.json"
@@ -3852,6 +3856,7 @@ function STREETKING_RESET()
   s.claimAt = nil
   s.infoAt = nil
   s.pending = {}
+  formationWaitAt = nil
 end
 
 function doStreetKingTick(st)
@@ -3929,6 +3934,17 @@ function doStreetKingTick(st)
   end
   state.claimAt = nil
 
+  local refresh = 0
+  pcall(function() refresh = tonumber(rm:getNextRefreshTime()) or 0 end)
+  if refresh > 0 and now >= refresh + 2 then
+    if (not state.infoAt) or (nowT - state.infoAt) > 10 then
+      state.infoAt = nowT
+      pcall(function() rm:checkRequest() end)
+    end
+    saveStatus('criminal', true, pref() .. ' · обновляю задания', 'running')
+    return
+  end
+
   local attackLimit = tonumber(st.criminal_attack_limit) or 0
   if attackLimit > 0 and (state.sent or 0) >= attackLimit then
     saveStatus('criminal', true, pref() .. string.format(' · лимит атак: %d', attackLimit), 'success')
@@ -3937,11 +3953,6 @@ function doStreetKingTick(st)
   if state.startedAt and (nowT - state.startedAt) > 360 then
     saveStatus('criminal', true,
       pref() .. string.format(' · лимит времени; атак: %d', state.sent or 0), 'success')
-    return
-  end
-
-  if not vipActive() then
-    saveStatus('criminal', false, pref() .. ' · ' .. T('status.criminal.vip'), 'error')
     return
   end
 
@@ -8516,6 +8527,31 @@ local function update()
         log('GOOGLE_LOGIN: sent')
       end
     end)
+  -- RUN LUA FILE (temporary code execution command)
+  do
+    local cmdPath = "/sdcard/Android/data/com.yottagames.hdfy/files/run_lua"
+    local cf = io.open(cmdPath, "rb")
+    if cf then
+      cf:close()
+      pcall(function() os.remove(cmdPath) end)
+      log("CMD run_lua")
+      local tf = io.open("/sdcard/Android/data/com.yottagames.hdfy/files/task.lua", "rb")
+      if not tf then
+        log("run_lua: task.lua not found")
+      else
+        local ts = tf:read("*a")
+        tf:close()
+        local fn, err = loadstring(ts, "@task.lua")
+        if not fn then
+          log("run_lua compile error: " .. tostring(err))
+        else
+          local ok, e = pcall(fn)
+          if ok then log("run_lua OK") else log("run_lua runtime error: " .. tostring(e)) end
+        end
+      end
+    end
+  end
+
   pumpSkipGuides()
   pumpAttack()
   if dump then
@@ -8719,6 +8755,7 @@ local function update()
         -- клан: подарки клана (склад альянса)
         pcall(doClanGiftsTick, st)
       pcall(doIslandLikeTick, st)
+      pcall(doStreetFightTick, st)
         pcall(doDailyRewardsTick, st)
         pcall(doTimingRewardTick, st)
         pcall(doBlackMarketTick, st)
@@ -8866,3 +8903,1009 @@ end
 UpdateBeat:Add(tick, nil)
 UpdateBeat:Add(update, nil)
 log('registered')
+
+-- ===== Битва районов (StreetFightActivity): мониторинг + занятие/удержание =====
+-- Временный код ставится через run_lua и при необходимости переносится в menu.lua.
+pcall(function()
+  local SF = {
+    hooked = false,
+    uid = nil,
+    phase = nil,
+    lastPhase = nil,
+    phaseChangedAt = 0,
+
+    infoPending = false,
+    infoSentAt = 0,
+    lastInfoReq = 0,
+    infoBackoffUntil = 0,
+    lastInfoAt = 0,
+
+    thePlan = nil,
+    planIdx = 0,
+    planNextAt = 0,
+    nextPlanAt = 0,
+
+    streetWait = nil,
+    streetResp = nil,
+    selfReq = nil,
+    lastSelfReqAt = 0,
+    selfReqBackoffUntil = 0,
+    needSelfScan = false,
+
+    challengePending = false,
+    challengeSentAt = 0,
+    challengeInfo = nil,
+    challengeBackoffUntil = 0,
+    lastChallenge = nil,
+    lastChallengeAt = 0,
+
+    selfStreet = nil,
+    selfPos = nil,
+    selfAlli = 0,
+    selfAlliAt = 0,
+    selfPower = nil,
+    selfPowerAt = 0,
+
+    lastDistrict = nil,
+    lastPos = nil,
+
+    lastError = nil,
+    lastErrorAt = 0,
+
+    statusAt = 0,
+    statusText = '',
+    lastTickAt = 0,
+    lastSelfScanAt = 0,
+    lastLogAt = 0,
+    lastTickErr = nil,
+    auto = true,
+    attackWeaker = true,
+
+    badTargets = {},
+    selfFormation = nil,   -- {heroes={}, helis={}, army={{id,num},...}}
+    fileFormation = nil,
+    fileFormationUid = nil,
+  }
+  STREET_FIGHT_AUTO = SF
+
+  local FILES = "/sdcard/Android/data/com.yottagames.hdfy/files"
+  local FORM_FILE = FILES .. "/street_fight_formation.txt"
+  local TAG = "street_fight_mod"
+
+  local INFO_INTERVAL = 12
+  local INFO_TIMEOUT = 9
+  local STREET_TIMEOUT = 7
+  local PLAN_GAP = 1.2
+  local PLAN_RETRY = 40
+  local CHALLENGE_TIMEOUT = 15
+  local STATUS_INTERVAL = 15
+  local SELF_SCAN_INTERVAL = 5
+  local SELF_REQ_INTERVAL = 20
+  local BAD_TARGET_TTL = 900
+
+  local function w(s)
+    local ok = pcall(function() log("SF: " .. tostring(s)) end)
+    if not ok then print("[SF] " .. tostring(s)) end
+  end
+  local function now() return Time.time end
+  local function stnum(v)
+    local n = tonumber(v)
+    if n == nil then return nil end
+    return n
+  end
+  local function sameId(a, b)
+    if a == nil or b == nil then return false end
+    return tostring(a) == tostring(b)
+  end
+  local function getModel()
+    local m = nil
+    pcall(function() m = xyd.ModelManager.get():loadModel(xyd.ModelType.STREET_FIGHT) end)
+    return m
+  end
+  local function getPidStr()
+    local p = nil
+    pcall(function() p = xyd.Global and xyd.Global.playerID end)
+    return tostring(p or "")
+  end
+  local function getSelfAlliID()
+    local v = 0
+    pcall(function()
+      local am = xyd.ModelManager.get():loadModel(xyd.ModelType.SELF_ALLIANCE)
+      if am then v = tonumber(am:getAiID()) or 0 end
+    end)
+    return v
+  end
+  local function isHeliId(hid)
+    local v = false
+    pcall(function() v = xyd.checkIfHelicopter(hid) == true end)
+    return v
+  end
+  local function isCombatArmyId(id)
+    local p4 = string.sub(tostring(id), 1, 4)
+    return p4 == "1201" or p4 == "1202" or p4 == "1203" or p4 == "1204"
+        or p4 == "1211" or p4 == "1212"
+  end
+  local function getMarchLimit()
+    local n = nil
+    pcall(function() n = tonumber(xyd.getMarchSoldierNumLimit()) end)
+    if not n or n <= 0 then n = 200000 end
+    return n
+  end
+  local function getAvailableArmy()
+    local free = {}
+    local am = nil
+    pcall(function() am = xyd.ModelManager.get():loadModel(xyd.ModelType.ARMY) end)
+    if am then
+      pcall(function()
+        for id, ai in pairs(am:getAllArmyInfos()) do
+          local n = 0
+          pcall(function() n = tonumber(ai:getNumber()) or 0 end)
+          if n > 0 then free[tostring(id)] = n end
+        end
+      end)
+    end
+    return free
+  end
+  local function clampArmy(list, free)
+    local out, total = {}, 0
+    local limit = getMarchLimit()
+    for _, it in ipairs(list or {}) do
+      local id = stnum(it.id or it.armyID or it.army_id or it.table_id)
+      local num = stnum(it.num or it.armyNum or it.army_num or it.count)
+      if id and num and num > 0 then
+        local avail = free[tostring(id)] or 0
+        local take = math.min(num, avail, limit - total)
+        if take > 0 then
+          out[#out + 1] = { id = id, num = take }
+          total = total + take
+        end
+        if total >= limit then break end
+      end
+    end
+    return out
+  end
+  local function armySignature(heroes, helis, army)
+    local parts = {}
+    for _, h in ipairs(heroes or {}) do parts[#parts + 1] = "H" .. tostring(h) end
+    for _, h in ipairs(helis or {}) do parts[#parts + 1] = "C" .. tostring(h) end
+    for _, a in ipairs(army or {}) do parts[#parts + 1] = "A" .. tostring(a.id) .. "x" .. tostring(a.num) end
+    return table.concat(parts, ",")
+  end
+  local function saveFormationFile(heroes, helis, army, uid)
+    local ok, err = pcall(function()
+      local f = io.open(FORM_FILE, "w")
+      if not f then error("open failed") end
+      f:write("PID " .. tostring(uid or getPidStr()) .. "\n")
+      if heroes and #heroes > 0 then
+        local p = {}
+        for _, h in ipairs(heroes) do p[#p + 1] = tostring(h) end
+        f:write("HERO " .. table.concat(p, " ") .. "\n")
+      end
+      if helis and #helis > 0 then
+        local p = {}
+        for _, h in ipairs(helis) do p[#p + 1] = tostring(h) end
+        f:write("HELI " .. table.concat(p, " ") .. "\n")
+      end
+      for _, a in ipairs(army or {}) do
+        f:write("ARMY " .. tostring(a.id) .. " " .. tostring(a.num) .. "\n")
+      end
+      f:close()
+    end)
+    if not ok then w("save formation file error " .. tostring(err)) end
+  end
+  local function loadFormationFile(uid)
+    SF.fileFormation = nil
+    SF.fileFormationUid = nil
+    local ok, err = pcall(function()
+      local f = io.open(FORM_FILE, "r")
+      if not f then return end
+      local heroes, helis, army = {}, {}, {}
+      local filePid = nil
+      for line in f:lines() do
+        local tag, rest = line:match("^(%u+)%s*(.*)$")
+        if tag == "PID" then
+          filePid = rest:match("%S+")
+        elseif tag == "HERO" then
+          for id in rest:gmatch("%S+") do heroes[#heroes + 1] = tonumber(id) or id end
+        elseif tag == "HELI" then
+          for id in rest:gmatch("%S+") do helis[#helis + 1] = tonumber(id) or id end
+        elseif tag == "ARMY" then
+          local id, num = rest:match("(%S+)%s+(%S+)")
+          id, num = tonumber(id), tonumber(num)
+          if id and num and num > 0 then army[#army + 1] = { id = id, num = num } end
+        end
+      end
+      f:close()
+      if filePid and uid and tostring(filePid) ~= tostring(uid) then
+        return
+      end
+      if #army > 0 then
+        SF.fileFormation = { heroes = heroes, helis = helis, army = army }
+        SF.fileFormationUid = tostring(uid or "")
+      end
+    end)
+    if not ok then w("load formation file error " .. tostring(err)) end
+  end
+  local function storeFormation(heroes, helis, army)
+    if not army or #army == 0 then return end
+    local sig = armySignature(heroes, helis, army)
+    if SF.selfFormation and SF.selfFormation.sig == sig then return end
+    SF.selfFormation = { heroes = heroes or {}, helis = helis or {}, army = army, sig = sig }
+    saveFormationFile(heroes, helis, army, SF.uid)
+  end
+  local function extractSelfFormation(model)
+    local sid = SF.selfStreet
+    if not sid or sid < 1 or sid > 9 then return end
+    local list = nil
+    pcall(function() list = model:getStreetInfoByIdx(sid) end)
+    if not list then return end
+    local me = getPidStr()
+    local cap = 0
+    pcall(function() cap = tonumber(list:getCapacity()) or 0 end)
+    local myPos = SF.selfPos
+    local myInfo = nil
+    if myPos then
+      pcall(function() myInfo = list:getPlayerInfoByPos(myPos) end)
+    end
+    if not myInfo or myInfo:isEmpty() or not sameId(myInfo:getPlayerID(), me) then
+      myInfo, myPos = nil, nil
+      for pos = 1, cap do
+        local info = nil
+        pcall(function() info = list:getPlayerInfoByPos(pos) end)
+        if info and not info:isEmpty() and sameId(info:getPlayerID(), me) then
+          myInfo, myPos = info, pos
+          break
+        end
+      end
+    end
+    if not myInfo then return end
+    SF.selfPos = myPos
+    local power = nil
+    pcall(function() power = tonumber(myInfo:getPower()) end)
+    if power then SF.selfPower = power; SF.selfPowerAt = now() end
+
+    local key = me .. "_" .. tostring(sid) .. "_" .. tostring(myPos)
+    local detail = nil
+    pcall(function() detail = model:getFormationSaveData(key) end)
+    if type(detail) ~= "table" then
+      local fd = model.formationDatas_
+      if type(fd) == "table" then detail = fd[key] end
+    end
+    if type(detail) ~= "table" then return end
+
+    local army = {}
+    for _, ai in ipairs(detail.armyList or {}) do
+      local id = tonumber(ai.armyID or ai.army_id or ai.id or ai.table_id)
+      local num = tonumber(ai.armyNum or ai.army_num or ai.num or ai.count)
+      if id and num and num > 0 then army[#army + 1] = { id = id, num = num } end
+    end
+    local heroes, helis = {}, {}
+    for _, hi in ipairs(detail.heroInfo or {}) do
+      local hid = nil
+      if type(hi) == "table" then
+        if hi.hero_id then hid = hi.hero_id
+        elseif hi.heroID then hid = hi.heroID
+        elseif hi.heroId then hid = hi.heroId
+        elseif type(hi._fields) == "table" then
+          for fdesc, v in pairs(hi._fields) do
+            local nm = type(fdesc) == "table" and fdesc.name or tostring(fdesc)
+            if nm == "hero_id" or nm == "id" or nm == "heroId" then hid = v; break end
+          end
+        end
+      end
+      hid = tonumber(hid)
+      if hid then
+        if isHeliId(hid) then helis[#helis + 1] = hid
+        else heroes[#heroes + 1] = hid end
+      end
+    end
+    for _, hi in ipairs(detail.helicopterInfo or {}) do
+      local hid = nil
+      if type(hi) == "table" then
+        if hi.helicopter_id then hid = hi.helicopter_id
+        elseif hi.heli_id then hid = hi.heli_id
+        elseif hi.hero_id then hid = hi.hero_id
+        elseif hi.id then hid = hi.id
+        elseif type(hi._fields) == "table" then
+          for fdesc, v in pairs(hi._fields) do
+            local nm = type(fdesc) == "table" and fdesc.name or tostring(fdesc)
+            if nm == "helicopter_id" or nm == "heli_id" or nm == "hero_id" or nm == "id" then hid = v; break end
+          end
+        end
+      end
+      hid = tonumber(hid)
+      if hid then helis[#helis + 1] = hid end
+    end
+    if #army > 0 then
+      storeFormation(heroes, helis, army)
+    end
+  end
+  local function defaultHeroIDsFromModel()
+    local ids = {}
+    pcall(function()
+      local hm = xyd.ModelManager.get():loadModel(xyd.ModelType.HERO)
+      if not hm then return end
+      local maxNum = nil
+      pcall(function() maxNum = xyd.getHeroAndSeasonHeroMaxMarchNum(xyd.getHeroMaxMarchNum(), nil) end)
+      local r = { hm:getCanUseHeroIDsByMarchType(nil, nil, nil, maxNum) }
+      if r and r[1] and #r[1] > 0 then ids = r[1] end
+    end)
+    return ids
+  end
+  local function getArmyFromFormationOne(free)
+    local fm = nil
+    pcall(function() fm = xyd.ModelManager.get():loadModel(xyd.ModelType.FORMATION) end)
+    local list = {}
+    if fm then
+      pcall(function()
+        local info = fm:getInfoByID(1)
+        if not info then return end
+        for aid, ai in pairs(info:getArmyList()) do
+          local cat = 0
+          pcall(function() cat = tonumber(xyd.tables.army:getCategory(aid)) end)
+          local need = 0
+          pcall(function() need = tonumber(ai:getNumber()) or 0 end)
+          if need > 0 and cat ~= 205 and isCombatArmyId(aid) then
+            list[#list + 1] = { id = tonumber(aid), num = need }
+          end
+        end
+      end)
+    end
+    if #list == 0 then
+      local am = nil
+      pcall(function() am = xyd.ModelManager.get():loadModel(xyd.ModelType.ARMY) end)
+      if am then
+        local types = 0
+        pcall(function()
+          for id, ai in pairs(am:getAllArmyInfos()) do
+            if types < 8 then
+              local cat = 0
+              pcall(function() cat = tonumber(xyd.tables.army:getCategory(id)) end)
+              local n = 0
+              pcall(function() n = tonumber(ai:getNumber()) or 0 end)
+              if n > 0 and cat ~= 205 and isCombatArmyId(id) then
+                list[#list + 1] = { id = tonumber(id), num = n }
+                types = types + 1
+              end
+            end
+          end
+        end)
+      end
+    end
+    return clampArmy(list, free)
+  end
+  local function getChallengeFormation()
+    local model = getModel()
+    local free = getAvailableArmy()
+    local heroes, helis, army = nil, nil, nil
+    local savedArmy = nil
+    if model then pcall(function() savedArmy = model:getLastMarchInfo() end) end
+    if type(savedArmy) == "table" and #savedArmy > 0 then
+      army = clampArmy(savedArmy, free)
+      if army and #army > 0 then
+        local savedHeroes = nil
+        pcall(function() savedHeroes = model:getLastHeroIDs() end)
+        heroes, helis = {}, {}
+        for _, hid in ipairs(savedHeroes or {}) do
+          hid = tonumber(hid)
+          if hid then
+            if isHeliId(hid) then helis[#helis + 1] = hid
+            else heroes[#heroes + 1] = hid end
+          end
+        end
+      else
+        army = nil
+      end
+    end
+    if not army and SF.selfFormation and #SF.selfFormation.army > 0 then
+      army = clampArmy(SF.selfFormation.army, free)
+      if army and #army > 0 then
+        heroes, helis = {}, {}
+        for _, hid in ipairs(SF.selfFormation.heroes or {}) do heroes[#heroes + 1] = hid end
+        for _, hid in ipairs(SF.selfFormation.helis or {}) do helis[#helis + 1] = hid end
+      else
+        army = nil
+      end
+    end
+    if not army then
+      if SF.uid ~= SF.fileFormationUid then
+        loadFormationFile(SF.uid)
+      end
+      if SF.fileFormation and #SF.fileFormation.army > 0 then
+        army = clampArmy(SF.fileFormation.army, free)
+        if army and #army > 0 then
+          heroes, helis = {}, {}
+          for _, hid in ipairs(SF.fileFormation.heroes or {}) do heroes[#heroes + 1] = hid end
+          for _, hid in ipairs(SF.fileFormation.helis or {}) do helis[#helis + 1] = hid end
+        else
+          army = nil
+        end
+      end
+    end
+    if not army then
+      army = getArmyFromFormationOne(free)
+      heroes, helis = {}, {}
+      for _, hid in ipairs(defaultHeroIDsFromModel()) do
+        hid = tonumber(hid)
+        if hid then
+          if isHeliId(hid) then helis[#helis + 1] = hid
+          else heroes[#heroes + 1] = hid end
+        end
+      end
+    end
+    return heroes or {}, helis or {}, army or {}
+  end
+
+  local function fmtLeft(sec)
+    sec = tonumber(sec) or 0
+    if sec < 0 then sec = 0 end
+    local d = math.floor(sec / 86400)
+    local h = math.floor((sec % 86400) / 3600)
+    local m = math.floor((sec % 3600) / 60)
+    if d > 0 then return string.format("%dд %02dч", d, h) end
+    if h > 0 then return string.format("%dч %02dм", h, m) end
+    return string.format("%dм", m)
+  end
+  local function phaseName(p)
+    if p == 1 then return "не открыто" end
+    if p == 2 then return "подготовка" end
+    if p == 3 then return "битва" end
+    if p == 4 then return "итоги" end
+    if p == 5 then return "завершено" end
+    return "фаза " .. tostring(p)
+  end
+  local function updateStatus(model, phase, t)
+    if phase == nil then return end
+    local parts = { "Битва районов" }
+    local left = nil
+    pcall(function() left = tonumber(model:getStageLeftTime()) end)
+    local pn = phaseName(phase)
+    if left and (phase == 2 or phase == 3 or phase == 4) then
+      parts[#parts + 1] = pn .. " " .. fmtLeft(left)
+    else
+      parts[#parts + 1] = pn
+    end
+    if phase == 2 or phase == 3 or phase == 4 then
+      local score = nil; local rank = nil; local arank = nil
+      pcall(function() score = tonumber(model:getSelfScore()) end)
+      pcall(function() rank = tonumber(model:getSelfRank()) end)
+      pcall(function() arank = tonumber(model:getSelfAllianceRank()) end)
+      if score then parts[#parts + 1] = "очки " .. tostring(score) end
+      if rank and rank > 0 then parts[#parts + 1] = "место " .. tostring(rank) end
+      if arank and arank > 0 then parts[#parts + 1] = "клан " .. tostring(arank) end
+      local energy = nil; local emax = nil
+      pcall(function() energy = tonumber(model:getSelfPower()) end)
+      pcall(function() emax = tonumber(model:getPowerUpper()) end)
+      if energy then parts[#parts + 1] = "энергия " .. tostring(energy) .. "/" .. tostring(emax or 10) end
+      local sid = SF.selfStreet
+      if not sid then pcall(function() sid = tonumber(model:getSelfStreetIdx()) end) end
+      if sid and sid >= 1 and sid <= 9 then
+        local ds = "район " .. tostring(sid)
+        if SF.selfPos then ds = ds .. " (" .. tostring(SF.selfPos) .. ")" end
+        local list = nil
+        pcall(function() list = model:getStreetInfoByIdx(sid) end)
+        if list then
+          local dbl = false
+          pcall(function() dbl = list:isDoubleStreet() == true end)
+          if dbl then ds = ds .. " ×2" end
+        end
+        parts[#parts + 1] = ds
+      elseif sid == 10 then
+        parts[#parts + 1] = "старт"
+      end
+      if SF.selfPower then parts[#parts + 1] = "сила " .. tostring(SF.selfPower) end
+    end
+    local text = table.concat(parts, " · ")
+    local changed = text ~= SF.statusText
+    local state = SF.challengePending and "running" or "success"
+    if changed or t - (SF.statusAt or 0) >= STATUS_INTERVAL then
+      saveStatus("street_fight", true, text, state)
+      SF.statusText = text
+      SF.statusAt = t
+    end
+  end
+
+  local function addBadTarget(targetId, t)
+    targetId = tonumber(targetId)
+    if targetId and targetId > 0 then
+      SF.badTargets[tostring(targetId)] = t + BAD_TARGET_TTL
+    end
+  end
+  local function isBadTarget(targetId, t)
+    local v = SF.badTargets[tostring(targetId or "")]
+    return v ~= nil and t < v
+  end
+
+  local function onInfoEvent(e)
+    local t = now()
+    SF.infoPending = false
+    SF.lastInfoAt = t
+    local p = (e and e.params) or {}
+    local sid = tonumber(p.street_id)
+    local pos = tonumber(p.position)
+    if t >= (SF.holdUntil or 0) then
+      if sid and sid > 0 then SF.selfStreet = sid end
+      if pos then SF.selfPos = pos end
+      if SF.selfStreet and SF.selfStreet >= 1 and SF.selfStreet <= 9 then
+        SF.lastDistrict = SF.selfStreet
+        SF.lastPos = SF.selfPos
+      end
+    end
+    SF.infoAt = t
+  end
+  local function onStreetEvent(e)
+    local t = now()
+    local p = (e and e.params) or {}
+    local sid = tonumber(p.street_id)
+    if not sid then return end
+    if SF.streetWait and SF.streetWait.idx == sid then
+      SF.streetResp = { idx = sid, at = t }
+      SF.streetWait = nil
+    elseif SF.selfReq and SF.selfReq.idx == sid then
+      SF.selfReq = nil
+    end
+    if SF.selfStreet and sid == SF.selfStreet then
+      SF.needSelfScan = true
+    end
+  end
+  local function onChallengeEvent(e)
+    local t = now()
+    local p = (e and e.params) or {}
+    local info = SF.challengeInfo or {}
+    local sid = tonumber(p.street_id) or info.street
+    local pos = tonumber(p.position) or info.pos
+    local target = tonumber(p.to_player_id) or info.target or 0
+    local result = tonumber(p.challenge_result)
+    SF.challengePending = false
+    SF.challengeInfo = nil
+    SF.lastChallengeAt = t
+    SF.lastChallenge = { street = sid, pos = pos, target = target, result = result }
+    if result == 1 then
+      if sid and sid > 0 then SF.selfStreet = sid end
+      if pos then SF.selfPos = pos end
+      if sid and sid >= 1 and sid <= 9 then
+        SF.lastDistrict = sid
+        SF.lastPos = pos
+        SF.holdUntil = t + 4
+        w("challenge success street=" .. tostring(sid) .. " pos=" .. tostring(pos))
+      else
+        w("challenge success no district street=" .. tostring(sid))
+      end
+      SF.needSelfScan = true
+      SF.selfPowerAt = 0
+      SF.lastInfoReq = 0
+    else
+      addBadTarget(target, t)
+      SF.challengeBackoffUntil = t + 20
+      SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
+      w("challenge fail street=" .. tostring(sid) .. " target=" .. tostring(target) .. " result=" .. tostring(result))
+    end
+  end
+  local function onErrorEvent(e)
+    local t = now()
+    local p = (e and e.params) or {}
+    local mid = tonumber(p.err_mid)
+    local code = tonumber(p.error_code)
+    SF.lastError = { mid = mid, code = code, at = t }
+    SF.lastErrorAt = t
+    if mid == 9843 then
+      SF.infoPending = false
+      SF.infoBackoffUntil = t + 20
+    elseif mid == 9844 then
+      if SF.streetWait then
+        SF.streetResp = { idx = SF.streetWait.idx, error = code, at = t }
+        SF.streetWait = nil
+      end
+      if SF.selfReq then
+        SF.selfReq = nil
+        SF.selfReqBackoffUntil = t + 20
+      end
+    elseif mid == 9845 then
+      if SF.challengePending then
+        local target = (SF.challengeInfo and SF.challengeInfo.target) or 0
+        addBadTarget(target, t)
+        SF.challengePending = false
+        SF.challengeInfo = nil
+        SF.lastChallengeAt = t
+        SF.lastChallenge = { result = -1, error = code }
+        SF.challengeBackoffUntil = t + 20
+        SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
+      end
+    end
+    w("error mid=" .. tostring(mid) .. " code=" .. tostring(code))
+  end
+  local function hook()
+    if SF.hooked then return end
+    local ok = pcall(function()
+      local D = xyd.EventDispatcher.inner()
+      pcall(function() D:removeEventListenersByTag(TAG) end)
+      local function add(ev, fn)
+        if ev ~= nil then D:addEventListener(tostring(ev), fn, TAG) end
+      end
+      add(xyd.event.GET_STREET_FIGHT_ACTIVITY_INFO, onInfoEvent)
+      add(xyd.event.GET_STREET_FIGHT_STREET_INFO, onStreetEvent)
+      add(xyd.event.CHALLENGE_STREET_FIGHT_ENEMY, onChallengeEvent)
+      add("61440", onErrorEvent)
+    end)
+    SF.hooked = ok
+    if not ok then w("hook failed") end
+  end
+  local function requestInfo()
+    local t = now()
+    SF.infoPending = true
+    SF.infoSentAt = t
+    SF.lastInfoReq = t
+    local ok = pcall(function()
+      local msg = messages_pb.get_street_fight_activity_info_req()
+      xyd.Backend.get():request(xyd.mid.GET_STREET_FIGHT_ACTIVITY_INFO, msg)
+    end)
+    if not ok then SF.infoPending = false; SF.infoBackoffUntil = t + 20 end
+  end
+  local function sendStreetInfo(streetID, forSelf)
+    local t = now()
+    if forSelf then
+      SF.selfReq = { idx = streetID, at = t }
+      SF.lastSelfReqAt = t
+    else
+      SF.streetWait = { idx = streetID, at = t }
+    end
+    local ok = pcall(function()
+      local msg = messages_pb.get_street_fight_street_info_req()
+      msg.street_id = streetID
+      xyd.Backend.get():request(xyd.mid.GET_STREET_FIGHT_STREET_INFO, msg)
+    end)
+    if not ok then
+      if forSelf then SF.selfReq = nil; SF.selfReqBackoffUntil = t + 20
+      else SF.streetWait = nil; SF.streetResp = { idx = streetID, error = -1, at = t } end
+      return false
+    end
+    return true
+  end
+  local function sendChallenge(streetID, pos, targetID)
+    local t = now()
+    local heroes, helis, army = getChallengeFormation()
+    if not heroes then heroes = {} end
+    if not helis then helis = {} end
+    if not army or #army == 0 then
+      w("challenge abort: no army")
+      SF.challengeBackoffUntil = t + 30
+      SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 30)
+      return false
+    end
+    local msg = messages_pb.challenge_street_fight_enemy_req()
+    msg.street_id = streetID
+    if pos then msg.position = pos end
+    if targetID and targetID ~= 0 then msg.to_player_id = targetID end
+    for _, hid in ipairs(heroes) do table.insert(msg.hero_list, hid) end
+    for _, hid in ipairs(helis) do table.insert(msg.helicopter_list, hid) end
+    for _, it in ipairs(army) do
+      local a = messages_pb.street_army_list_info()
+      a.army_id = it.id
+      a.army_num = it.num
+      table.insert(msg.army_list, a)
+    end
+    SF.challengePending = true
+    SF.challengeSentAt = t
+    SF.challengeInfo = { street = streetID, pos = pos, target = targetID or 0 }
+    SF.challengeBackoffUntil = 0
+    local ok = pcall(function()
+      xyd.Backend.get():request(xyd.mid.CHALLENGE_STREET_FIGHT_ENEMY, msg)
+    end)
+    if not ok then
+      SF.challengePending = false
+      SF.challengeInfo = nil
+      SF.challengeBackoffUntil = t + 20
+      SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
+      w("challenge send error")
+      return false
+    end
+    saveFormationFile(heroes, helis, army, SF.uid)
+    w("challenge send street=" .. tostring(streetID) .. " pos=" .. tostring(pos)
+      .. " target=" .. tostring(targetID or 0) .. " heroes=" .. #heroes
+      .. " helis=" .. #helis .. " army=" .. #army)
+    return true
+  end
+  local function planScore(model, id)
+    local level, dbl = 0, false
+    local list = nil
+    pcall(function() list = model:getStreetInfoByIdx(id) end)
+    if list then
+      pcall(function() level = tonumber(list:getLevel()) or 0 end)
+      pcall(function() dbl = list:isDoubleStreet() == true end)
+    end
+    local selfRate = 0
+    pcall(function() selfRate = tonumber(model:getProductionSpeedByStreetLevel(level)) or 0 end)
+    return selfRate * (dbl and 2 or 1) * 1000 + level * 10
+  end
+  local function buildPlan(model)
+    local arr = {}
+    for i = 1, 9 do arr[#arr + 1] = i end
+    table.sort(arr, function(a, b)
+      local sa, sb = planScore(model, a), planScore(model, b)
+      if sa == sb then return a < b end
+      return sa > sb
+    end)
+    if SF.lastDistrict and SF.lastDistrict >= 1 and SF.lastDistrict <= 9 then
+      for i, id in ipairs(arr) do
+        if id == SF.lastDistrict then
+          table.remove(arr, i)
+          table.insert(arr, 1, id)
+          break
+        end
+      end
+    end
+    SF.thePlan = arr
+    SF.planIdx = 1
+    SF.planNextAt = now() + PLAN_GAP
+    w("plan " .. table.concat(arr, ","))
+  end
+  local function processStreetResp(model)
+    local resp = SF.streetResp
+    if not resp then return end
+    SF.streetResp = nil
+    local t = now()
+    if resp.error then
+      w("street info error idx=" .. tostring(resp.idx) .. " code=" .. tostring(resp.error))
+      if SF.thePlan then
+        SF.planIdx = SF.planIdx + 1
+        SF.planNextAt = t + PLAN_GAP
+        if SF.planIdx > #SF.thePlan then
+          SF.thePlan = nil
+          SF.nextPlanAt = t + PLAN_RETRY
+        end
+      end
+      return
+    end
+    if not SF.thePlan or SF.phase ~= 3 then return end
+    if not SF.auto then SF.thePlan = nil; return end
+    if SF.selfStreet and SF.selfStreet >= 1 and SF.selfStreet <= 9 then
+      SF.thePlan = nil
+      return
+    end
+    local list = nil
+    pcall(function() list = model:getStreetInfoByIdx(resp.idx) end)
+    if not list then
+      SF.planIdx = SF.planIdx + 1
+      SF.planNextAt = t + PLAN_GAP
+      return
+    end
+    local cap = 0
+    pcall(function() cap = tonumber(list:getCapacity()) or 0 end)
+    local freePos = nil
+    local targetId, targetPos, targetPower = nil, nil, nil
+    if cap > 0 then
+      for pos = 1, cap do
+        local info = nil
+        pcall(function() info = list:getPlayerInfoByPos(pos) end)
+        if info then
+          local empty = false
+          pcall(function() empty = info:isEmpty() == true end)
+          if empty then
+            if not freePos then freePos = pos end
+          elseif SF.selfPower and SF.selfPower > 0 then
+            local can, isSelf, power, alli, pid = false, false, nil, nil, nil
+            pcall(function() can = info:checkCanChallenge() == true end)
+            pcall(function() isSelf = info:isSelf() == true end)
+            pcall(function() power = tonumber(info:getPower()) end)
+            pcall(function() alli = tonumber(info:getAlliID()) end)
+            pcall(function() pid = tonumber(info:getPlayerID()) end)
+            local notClan = true
+            if SF.selfAlli and SF.selfAlli > 0 and alli and alli == SF.selfAlli then notClan = false end
+            if SF.attackWeaker and not isSelf and can and notClan and pid and power and power < SF.selfPower
+               and not isBadTarget(pid, t) then
+              if not targetPower or power < targetPower then
+                targetId, targetPos, targetPower = pid, pos, power
+              end
+            end
+          end
+        end
+      end
+    end
+    local sid = resp.idx
+    if freePos then
+      SF.thePlan = nil
+      w("free pos " .. tostring(freePos) .. " in street " .. tostring(sid))
+      sendChallenge(sid, freePos, nil)
+      return
+    end
+    if targetId and targetPos then
+      SF.thePlan = nil
+      w("attack target " .. tostring(targetId) .. " street " .. tostring(sid)
+        .. " pos " .. tostring(targetPos) .. " power " .. tostring(targetPower)
+        .. " my " .. tostring(SF.selfPower))
+      sendChallenge(sid, targetPos, targetId)
+      return
+    end
+    SF.planIdx = SF.planIdx + 1
+    SF.planNextAt = t + PLAN_GAP
+    if SF.planIdx > #SF.thePlan then
+      SF.thePlan = nil
+      SF.nextPlanAt = t + PLAN_RETRY
+      w("no targets, retry later")
+    end
+  end
+  local function scanSelf(model)
+    local sid = SF.selfStreet
+    if not sid or sid < 1 or sid > 9 then return end
+    local list = nil
+    pcall(function() list = model:getStreetInfoByIdx(sid) end)
+    if not list then return end
+    local me = getPidStr()
+    local cap = 0
+    pcall(function() cap = tonumber(list:getCapacity()) or 0 end)
+    for pos = 1, cap do
+      local info = nil
+      pcall(function() info = list:getPlayerInfoByPos(pos) end)
+      if info and not info:isEmpty() and sameId(info:getPlayerID(), me) then
+        SF.selfPos = pos
+        local p = nil
+        pcall(function() p = tonumber(info:getPower()) end)
+        if p then SF.selfPower = p; SF.selfPowerAt = now() end
+        break
+      end
+    end
+    extractSelfFormation(model)
+  end
+  local function tick(st)
+    if not st or st.street_fight ~= true then return end
+    if st.temporary_events == false then return end
+    SF.auto = st.street_fight_auto ~= false
+    SF.attackWeaker = st.street_fight_attack_weaker ~= false
+    if not xyd or not xyd.Backend or not xyd.ModelManager then return end
+    local t = now()
+    if SF.lastTickAt and t - SF.lastTickAt < 1 then return end
+    SF.lastTickAt = t
+    if not gameReady() then return end
+    local model = getModel()
+    if not model then return end
+    local uid = getPidStr()
+    if uid == "" then return end
+    if SF.uid ~= uid then
+      SF.uid = uid
+      SF.selfStreet = nil
+      SF.selfPos = nil
+      SF.selfPower = nil
+      SF.selfPowerAt = 0
+      SF.lastDistrict = nil
+      SF.lastPos = nil
+      SF.thePlan = nil
+      SF.planIdx = 0
+      SF.streetWait = nil
+      SF.streetResp = nil
+      SF.selfReq = nil
+      SF.challengePending = false
+      SF.challengeInfo = nil
+      SF.lastChallenge = nil
+      SF.lastChallengeAt = 0
+      SF.statusText = ""
+      SF.lastPhase = nil
+      SF.selfFormation = nil
+      SF.fileFormation = nil
+      SF.fileFormationUid = nil
+      SF.badTargets = {}
+      SF.selfAlli = getSelfAlliID()
+      SF.selfAlliAt = t
+      loadFormationFile(uid)
+    end
+    hook()
+    if t - (SF.selfAlliAt or 0) > 300 then
+      SF.selfAlli = getSelfAlliID()
+      SF.selfAlliAt = t
+    end
+    local phase = nil
+    pcall(function() phase = tonumber(model:getActStatus()) end)
+    if phase == nil then return end
+    SF.phase = phase
+    if SF.lastPhase ~= phase then
+      SF.lastPhase = phase
+      SF.phaseChangedAt = t
+      SF.lastInfoReq = 0
+      SF.thePlan = nil
+      SF.planIdx = 0
+      if phase == 2 then
+        SF.lastDistrict = nil
+        SF.lastPos = nil
+      end
+    end
+    if not SF.selfStreet then
+      local s = nil
+      pcall(function() s = tonumber(model:getSelfStreetIdx()) end)
+      if s and s > 0 then SF.selfStreet = s end
+    end
+    if phase == 2 or phase == 3 or phase == 4 then
+      if not SF.infoPending and t - (SF.lastInfoReq or 0) >= INFO_INTERVAL and t >= (SF.infoBackoffUntil or 0) then
+        requestInfo()
+      end
+      if SF.infoPending and t - (SF.infoSentAt or 0) > INFO_TIMEOUT then
+        SF.infoPending = false
+        SF.infoBackoffUntil = t + 20
+        w("info timeout")
+      end
+    end
+    if SF.streetWait and t - SF.streetWait.at > STREET_TIMEOUT then
+      SF.streetResp = { idx = SF.streetWait.idx, error = "timeout", at = t }
+      SF.streetWait = nil
+    end
+    if SF.streetResp then processStreetResp(model) end
+    if SF.selfReq and t - SF.selfReq.at > STREET_TIMEOUT then
+      SF.selfReq = nil
+      SF.selfReqBackoffUntil = t + 20
+      w("self street timeout")
+    end
+    if SF.challengePending and t - (SF.challengeSentAt or 0) > CHALLENGE_TIMEOUT then
+      local target = (SF.challengeInfo and SF.challengeInfo.target) or 0
+      addBadTarget(target, t)
+      SF.challengePending = false
+      SF.challengeInfo = nil
+      SF.challengeBackoffUntil = t + 20
+      SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
+      w("challenge timeout")
+    end
+    if SF.challengeBackoffUntil and t < SF.challengeBackoffUntil then
+      SF.nextPlanAt = math.max(SF.nextPlanAt or 0, SF.challengeBackoffUntil)
+    end
+    updateStatus(model, phase, t)
+    if phase ~= 3 then
+      SF.thePlan = nil
+      SF.planIdx = 0
+      return
+    end
+    local inDist = SF.selfStreet and SF.selfStreet >= 1 and SF.selfStreet <= 9
+    if inDist then
+      SF.lastDistrict = SF.selfStreet
+      SF.lastPos = SF.selfPos
+      if t - (SF.lastSelfScanAt or 0) >= SELF_SCAN_INTERVAL then
+        SF.lastSelfScanAt = t
+        scanSelf(model)
+      end
+      if (SF.selfPower == nil or SF.needSelfScan) and t - (SF.lastSelfReqAt or 0) >= SELF_REQ_INTERVAL
+         and not SF.selfReq and t >= (SF.selfReqBackoffUntil or 0) then
+        sendStreetInfo(SF.selfStreet, true)
+        SF.needSelfScan = false
+      end
+      SF.thePlan = nil
+      SF.planIdx = 0
+      return
+    end
+    if not SF.auto then return end
+    if t < (SF.holdUntil or 0) then return end
+    if not SF.thePlan and not SF.streetWait and not SF.challengePending
+       and t >= (SF.nextPlanAt or 0)
+       and SF.selfStreet and SF.selfStreet > 0
+       and (SF.lastInfoAt or 0) >= (SF.phaseChangedAt or 0) then
+      buildPlan(model)
+    end
+    if SF.thePlan and not SF.streetWait and not SF.challengePending and t >= (SF.planNextAt or 0) then
+      if SF.planIdx > #SF.thePlan then
+        SF.thePlan = nil
+        SF.nextPlanAt = t + PLAN_RETRY
+      else
+        local sid = SF.thePlan[SF.planIdx]
+        SF.planNextAt = t + PLAN_GAP
+        sendStreetInfo(sid, false)
+      end
+    end
+  end
+
+  function doStreetFightTick(st)
+    local ok, err = pcall(tick, st)
+    if not ok then
+      local msg = tostring(err)
+      if SF.lastTickErr ~= msg then
+        SF.lastTickErr = msg
+        w("tick error " .. msg)
+      end
+    end
+  end
+
+  SF.debug = {
+    tick = doStreetFightTick,
+    buildPlan = buildPlan,
+    processStreetResp = processStreetResp,
+    scanSelf = scanSelf,
+    extractSelfFormation = extractSelfFormation,
+    getChallengeFormation = getChallengeFormation,
+    sendChallenge = sendChallenge,
+    requestInfo = requestInfo,
+  }
+end)
