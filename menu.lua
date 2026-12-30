@@ -8939,6 +8939,13 @@ pcall(function()
     lastChallenge = nil,
     lastChallengeAt = 0,
 
+    planMode = "enter",
+    currentDouble = nil,
+    leavePending = false,
+    leaveSentAt = 0,
+    leaveBackoffUntil = 0,
+    nextRelocateAt = 0,
+
     selfStreet = nil,
     selfPos = nil,
     selfAlli = 0,
@@ -8954,6 +8961,7 @@ pcall(function()
 
     statusAt = 0,
     statusText = '',
+    statusState = '',
     lastTickAt = 0,
     lastSelfScanAt = 0,
     lastLogAt = 0,
@@ -8977,6 +8985,7 @@ pcall(function()
   local STREET_TIMEOUT = 7
   local PLAN_GAP = 1.2
   local PLAN_RETRY = 40
+  local RELOCATE_INTERVAL = 30
   local CHALLENGE_TIMEOUT = 15
   local STATUS_INTERVAL = 15
   local SELF_SCAN_INTERVAL = 5
@@ -9396,11 +9405,12 @@ pcall(function()
       if SF.selfPower then parts[#parts + 1] = "сила " .. tostring(SF.selfPower) end
     end
     local text = table.concat(parts, " · ")
-    local changed = text ~= SF.statusText
-    local state = SF.challengePending and "running" or "success"
+    local state = (SF.challengePending or SF.leavePending) and "running" or "success"
+    local changed = text ~= SF.statusText or state ~= (SF.statusState or "")
     if changed or t - (SF.statusAt or 0) >= STATUS_INTERVAL then
       saveStatus("street_fight", true, text, state)
       SF.statusText = text
+      SF.statusState = state
       SF.statusAt = t
     end
   end
@@ -9456,6 +9466,8 @@ pcall(function()
     local pos = tonumber(p.position) or info.pos
     local target = tonumber(p.to_player_id) or info.target or 0
     local result = tonumber(p.challenge_result)
+    local wasLeave = SF.leavePending
+    SF.leavePending = false
     SF.challengePending = false
     SF.challengeInfo = nil
     SF.lastChallengeAt = t
@@ -9480,6 +9492,21 @@ pcall(function()
       SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
       w("challenge fail street=" .. tostring(sid) .. " target=" .. tostring(target) .. " result=" .. tostring(result))
     end
+    if wasLeave then
+      SF.thePlan = nil
+      SF.planIdx = 0
+      SF.planMode = "enter"
+      if result == 1 then
+        SF.leaveBackoffUntil = 0
+        SF.challengeBackoffUntil = 0
+        SF.nextPlanAt = 0
+        w("leave success")
+      else
+        SF.leaveBackoffUntil = t + 30
+        SF.nextRelocateAt = t + RELOCATE_INTERVAL
+        w("leave fail")
+      end
+    end
   end
   local function onErrorEvent(e)
     local t = now()
@@ -9501,7 +9528,17 @@ pcall(function()
         SF.selfReqBackoffUntil = t + 20
       end
     elseif mid == 9845 then
-      if SF.challengePending then
+      if SF.leavePending then
+        SF.leavePending = false
+        SF.leaveBackoffUntil = t + 30
+        SF.nextRelocateAt = t + RELOCATE_INTERVAL
+        SF.thePlan = nil
+        SF.planIdx = 0
+        SF.planMode = "enter"
+        SF.lastChallengeAt = t
+        SF.lastChallenge = { result = -1, error = code, leave = true }
+        w("leave error code=" .. tostring(code))
+      elseif SF.challengePending then
         local target = (SF.challengeInfo and SF.challengeInfo.target) or 0
         addBadTarget(target, t)
         SF.challengePending = false
@@ -9605,6 +9642,39 @@ pcall(function()
       .. " helis=" .. #helis .. " army=" .. #army)
     return true
   end
+  local function selfStreetDouble(model)
+    local sid = SF.selfStreet
+    if not sid or sid < 1 or sid > 9 then return nil end
+    local list = nil
+    pcall(function() list = model:getStreetInfoByIdx(sid) end)
+    if not list then return nil end
+    local dbl = nil
+    pcall(function() dbl = list:isDoubleStreet() end)
+    if dbl == nil then return nil end
+    return dbl == true
+  end
+  local function sendLeave()
+    local t = now()
+    if SF.leavePending or SF.challengePending then return false end
+    SF.leavePending = true
+    SF.leaveSentAt = t
+    SF.leaveBackoffUntil = 0
+    local ok = pcall(function()
+      local msg = messages_pb.challenge_street_fight_enemy_req()
+      msg.street_id = 10
+      msg.position = 0
+      xyd.Backend.get():request(xyd.mid.CHALLENGE_STREET_FIGHT_ENEMY, msg)
+    end)
+    if not ok then
+      SF.leavePending = false
+      SF.leaveBackoffUntil = t + 30
+      SF.nextRelocateAt = t + RELOCATE_INTERVAL
+      w("leave send error")
+      return false
+    end
+    w("leave send for relocate")
+    return true
+  end
   local function planScore(model, id)
     local level, dbl = 0, false
     local list = nil
@@ -9629,9 +9699,40 @@ pcall(function()
       return sa > sb
     end)
     SF.thePlan = arr
+    SF.planMode = "enter"
     SF.planIdx = 1
     SF.planNextAt = now() + PLAN_GAP
     w("plan " .. table.concat(arr, ","))
+  end
+  local function buildRelocatePlan(model)
+    local arr = {}
+    for i = 1, 9 do
+      if i ~= SF.selfStreet then
+        local list = nil
+        pcall(function() list = model:getStreetInfoByIdx(i) end)
+        if list then
+          local dbl = false
+          pcall(function() dbl = list:isDoubleStreet() == true end)
+          if dbl then arr[#arr + 1] = i end
+        end
+      end
+    end
+    if #arr == 0 then
+      SF.thePlan = nil
+      SF.nextRelocateAt = now() + RELOCATE_INTERVAL
+      return false
+    end
+    table.sort(arr, function(a, b)
+      local sa, sb = planScore(model, a), planScore(model, b)
+      if sa == sb then return a < b end
+      return sa > sb
+    end)
+    SF.thePlan = arr
+    SF.planMode = "relocate"
+    SF.planIdx = 1
+    SF.planNextAt = now() + PLAN_GAP
+    w("relocate plan " .. table.concat(arr, ","))
+    return true
   end
   local function processStreetResp(model)
     local resp = SF.streetResp
@@ -9645,16 +9746,25 @@ pcall(function()
         SF.planNextAt = t + PLAN_GAP
         if SF.planIdx > #SF.thePlan then
           SF.thePlan = nil
-          SF.nextPlanAt = t + PLAN_RETRY
+          if SF.planMode == "relocate" then
+            SF.nextRelocateAt = t + RELOCATE_INTERVAL
+          else
+            SF.nextPlanAt = t + PLAN_RETRY
+          end
         end
       end
       return
     end
     if not SF.thePlan or SF.phase ~= 3 then return end
     if not SF.auto then SF.thePlan = nil; return end
-    if SF.selfStreet and SF.selfStreet >= 1 and SF.selfStreet <= 9 then
-      SF.thePlan = nil
-      return
+    local inNow = SF.selfStreet and SF.selfStreet >= 1 and SF.selfStreet <= 9
+    local relocating = (SF.planMode == "relocate")
+    if inNow then
+      local dbl = selfStreetDouble(model)
+      if not relocating or dbl ~= false then
+        SF.thePlan = nil
+        return
+      end
     end
     local list = nil
     pcall(function() list = model:getStreetInfoByIdx(resp.idx) end)
@@ -9662,6 +9772,19 @@ pcall(function()
       SF.planIdx = SF.planIdx + 1
       SF.planNextAt = t + PLAN_GAP
       return
+    end
+    if relocating then
+      local still = false
+      pcall(function() still = list:isDoubleStreet() == true end)
+      if not still then
+        SF.planIdx = SF.planIdx + 1
+        SF.planNextAt = t + PLAN_GAP
+        if SF.planIdx > #SF.thePlan then
+          SF.thePlan = nil
+          SF.nextRelocateAt = t + RELOCATE_INTERVAL
+        end
+        return
+      end
     end
     local cap = 0
     pcall(function() cap = tonumber(list:getCapacity()) or 0 end)
@@ -9698,12 +9821,25 @@ pcall(function()
     local sid = resp.idx
     if freePos then
       SF.thePlan = nil
+      if relocating then
+        SF.planMode = "enter"
+        w("relocate candidate free pos " .. tostring(freePos) .. " in street " .. tostring(sid))
+        sendLeave()
+        return
+      end
       w("free pos " .. tostring(freePos) .. " in street " .. tostring(sid))
       sendChallenge(sid, freePos, nil)
       return
     end
     if targetId and targetPos then
       SF.thePlan = nil
+      if relocating then
+        SF.planMode = "enter"
+        w("relocate candidate target " .. tostring(targetId) .. " street " .. tostring(sid)
+          .. " pos " .. tostring(targetPos) .. " power " .. tostring(targetPower))
+        sendLeave()
+        return
+      end
       w("attack target " .. tostring(targetId) .. " street " .. tostring(sid)
         .. " pos " .. tostring(targetPos) .. " power " .. tostring(targetPower)
         .. " my " .. tostring(SF.selfPower))
@@ -9714,7 +9850,11 @@ pcall(function()
     SF.planNextAt = t + PLAN_GAP
     if SF.planIdx > #SF.thePlan then
       SF.thePlan = nil
-      SF.nextPlanAt = t + PLAN_RETRY
+      if SF.planMode == "relocate" then
+        SF.nextRelocateAt = t + RELOCATE_INTERVAL
+      else
+        SF.nextPlanAt = t + PLAN_RETRY
+      end
       w("no targets, retry later")
     end
   end
@@ -9769,9 +9909,16 @@ pcall(function()
       SF.selfReq = nil
       SF.challengePending = false
       SF.challengeInfo = nil
+      SF.leavePending = false
+      SF.leaveSentAt = 0
+      SF.leaveBackoffUntil = 0
+      SF.nextRelocateAt = 0
+      SF.planMode = "enter"
+      SF.currentDouble = nil
       SF.lastChallenge = nil
       SF.lastChallengeAt = 0
       SF.statusText = ""
+      SF.statusState = ""
       SF.lastPhase = nil
       SF.selfFormation = nil
       SF.fileFormation = nil
@@ -9835,6 +9982,15 @@ pcall(function()
       SF.nextPlanAt = math.max(SF.nextPlanAt or 0, t + 20)
       w("challenge timeout")
     end
+    if SF.leavePending and t - (SF.leaveSentAt or 0) > CHALLENGE_TIMEOUT then
+      SF.leavePending = false
+      SF.leaveBackoffUntil = t + 30
+      SF.nextRelocateAt = t + RELOCATE_INTERVAL
+      SF.thePlan = nil
+      SF.planIdx = 0
+      SF.planMode = "enter"
+      w("leave timeout")
+    end
     if SF.challengeBackoffUntil and t < SF.challengeBackoffUntil then
       SF.nextPlanAt = math.max(SF.nextPlanAt or 0, SF.challengeBackoffUntil)
     end
@@ -9857,22 +10013,47 @@ pcall(function()
         sendStreetInfo(SF.selfStreet, true)
         SF.needSelfScan = false
       end
-      SF.thePlan = nil
-      SF.planIdx = 0
-      return
+      if not SF.auto then
+        SF.thePlan = nil
+        SF.planIdx = 0
+        return
+      end
+      if SF.leavePending then return end
+      local currentDouble = selfStreetDouble(model)
+      SF.currentDouble = currentDouble
+      if currentDouble ~= false then
+        SF.thePlan = nil
+        SF.planIdx = 0
+        return
+      end
+      if SF.planMode ~= "relocate" then
+        SF.thePlan = nil
+        SF.planIdx = 0
+      end
     end
     if not SF.auto then return end
     if t < (SF.holdUntil or 0) then return end
-    if not SF.thePlan and not SF.streetWait and not SF.challengePending
-       and t >= (SF.nextPlanAt or 0)
-       and SF.selfStreet and SF.selfStreet > 0
-       and (SF.lastInfoAt or 0) >= (SF.phaseChangedAt or 0) then
-      buildPlan(model)
+    if not SF.thePlan and not SF.streetWait and not SF.challengePending and not SF.leavePending then
+      if inDist then
+        if t >= (SF.nextRelocateAt or 0) and t >= (SF.leaveBackoffUntil or 0)
+           and (SF.lastInfoAt or 0) >= (SF.phaseChangedAt or 0) then
+          buildRelocatePlan(model)
+        end
+      elseif t >= (SF.nextPlanAt or 0)
+         and SF.selfStreet and SF.selfStreet > 0
+         and (SF.lastInfoAt or 0) >= (SF.phaseChangedAt or 0) then
+        buildPlan(model)
+      end
     end
-    if SF.thePlan and not SF.streetWait and not SF.challengePending and t >= (SF.planNextAt or 0) then
+    if SF.thePlan and not SF.streetWait and not SF.challengePending and not SF.leavePending
+       and t >= (SF.planNextAt or 0) then
       if SF.planIdx > #SF.thePlan then
         SF.thePlan = nil
-        SF.nextPlanAt = t + PLAN_RETRY
+        if SF.planMode == "relocate" then
+          SF.nextRelocateAt = t + RELOCATE_INTERVAL
+        else
+          SF.nextPlanAt = t + PLAN_RETRY
+        end
       else
         local sid = SF.thePlan[SF.planIdx]
         SF.planNextAt = t + PLAN_GAP
@@ -9900,6 +10081,9 @@ pcall(function()
     extractSelfFormation = extractSelfFormation,
     getChallengeFormation = getChallengeFormation,
     sendChallenge = sendChallenge,
+    sendLeave = sendLeave,
+    buildRelocatePlan = buildRelocatePlan,
+    selfStreetDouble = selfStreetDouble,
     requestInfo = requestInfo,
   }
 end)
