@@ -9615,7 +9615,10 @@ pcall(function()
     end
     local selfRate = 0
     pcall(function() selfRate = tonumber(model:getProductionSpeedByStreetLevel(level)) or 0 end)
-    return selfRate * (dbl and 2 or 1) * 1000 + level * 10
+    -- Все районы ×2 всегда выше любых районов без ×2.
+    -- Внутри одной группы сохраняем приоритет последнего района и силу производства.
+    local lastBonus = (id == SF.lastDistrict) and 50000 or 0
+    return (dbl and 1000000 or 0) + lastBonus + selfRate * (dbl and 2 or 1) * 1000 + level * 10
   end
   local function buildPlan(model)
     local arr = {}
@@ -9625,15 +9628,6 @@ pcall(function()
       if sa == sb then return a < b end
       return sa > sb
     end)
-    if SF.lastDistrict and SF.lastDistrict >= 1 and SF.lastDistrict <= 9 then
-      for i, id in ipairs(arr) do
-        if id == SF.lastDistrict then
-          table.remove(arr, i)
-          table.insert(arr, 1, id)
-          break
-        end
-      end
-    end
     SF.thePlan = arr
     SF.planIdx = 1
     SF.planNextAt = now() + PLAN_GAP
