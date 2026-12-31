@@ -21,7 +21,7 @@ TCP_KEYS = { vip = true, buffs = true, resources = true, building = true, buildi
              clan_invest = true, clan_assist = true, clan_help = true, clan_gifts = true,
              criminal = true, mining = true, train = true, plantation = true,
              plantation_steal = true, plantation_sell = true,
-             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true, misc = true, street_fight = true }   -- статусы этих функций идут только по TCP
+             island_like = true, login = true, ready = true, daily_rewards = true, timing_reward = true, black_market = true, sign = true, prison = true, city_buff = true, city_buff_shield = true, city_buff_robbery = true, gems = true, active_skills = true, gather_return = true, misc = true, street_fight = true, lighthouse = true, carmod_lottery = true }   -- статусы этих функций идут только по TCP
 TCP_LAST = TCP_LAST or {}
 local okFfi, ffi = pcall(require, "ffi")
 TCP_HOST, TCP_PORT = TCP_HOST or "10.0.2.2", TCP_PORT or 8765
@@ -389,7 +389,9 @@ local function readSettings()
            temporary_events = pick("temporary_events"),
            street_fight = pick("street_fight"),
            street_fight_auto = pick("street_fight_auto"),
-           street_fight_attack_weaker = pick("street_fight_attack_weaker") }
+           street_fight_attack_weaker = pick("street_fight_attack_weaker"),
+           lighthouse = pick("lighthouse"),
+           lighthouse_map = tonumber(text:match('"lighthouse_map"%s*:%s*(%d+)')) or 1 }
 end
 
 local STATUS_FLAG = "/sdcard/Android/data/com.yottagames.hdfy/files/mod_status.json"
@@ -6884,10 +6886,10 @@ function doCarmodLotteryTick(st)
       end
     end
     if #drew > 0 then
-      saveStatus('misc', true, 'бесплатные вытяжки: ' .. table.concat(drew, ','), 'running')
+      saveStatus('carmod_lottery', true, 'бесплатные вытяжки: ' .. table.concat(drew, ','), 'running')
       log('CARMOD_LOTTERY: free types=' .. table.concat(drew, ','))
     else
-      saveStatus('misc', true, 'бесплатных вытяжек нет', 'success')
+      saveStatus('carmod_lottery', true, 'бесплатных вытяжек нет', 'success')
     end
   end)
   if not ok then log('CARMOD_LOTTERY: err ' .. tostring(err)) end
@@ -8756,6 +8758,7 @@ local function update()
         pcall(doClanGiftsTick, st)
       pcall(doIslandLikeTick, st)
       pcall(doStreetFightTick, st)
+      pcall(doLighthouseTick, st)
         pcall(doDailyRewardsTick, st)
         pcall(doTimingRewardTick, st)
         pcall(doBlackMarketTick, st)
@@ -10087,3 +10090,550 @@ pcall(function()
     requestInfo = requestInfo,
   }
 end)
+
+-- ===== «Маяк» / «Мореплавание» (Lighthouse): отправка кораблей и сбор груза =====
+-- Работает только с картой, выбранной в настройках бота (lighthouse_map).
+-- Только туман до 100%, затем события. Улучшения и автоисследование не используются.
+pcall(function()
+  log("LIGHTHOUSE block loaded")
+  local LH = {
+    uid = nil,
+    mapID = nil,
+    lastTickAt = 0,
+    statusAt = 0,
+    statusText = "",
+    statusState = "",
+    lastError = nil,
+    lastErrorAt = 0,
+    dispatchPending = {},
+    claimPending = {},
+    dispatchBackoff = {},
+    claimBackoff = {},
+    reserved = {},
+    sent = 0,
+    collected = 0,
+    infoReqAt = 0,
+    mapReqAt = 0,
+    lastAction = "",
+    lastActionAt = 0,
+  }
+  LIGHTHOUSE_AUTO = LH
+
+  local FILES = "/sdcard/Android/data/com.yottagames.hdfy/files"
+  local MATERIALS = {
+    [21301946] = true,   -- композитные панели (трюм)
+    [21301947] = true,   -- лёгкие сплавы (винт)
+    [21301948] = true,   -- основные детали (трюм и винт)
+  }
+  local SHIP_IDLE = 0
+  local SHIP_SAILING = 3
+  local SHIP_UNLOADING = 5
+  local CELL_FRONTIER = 2
+  local TICK_INTERVAL = 1.0
+  local STATUS_INTERVAL = 5.0
+  local INFO_RETRY = 10.0
+  local MAP_RETRY = 10.0
+  local DISPATCH_PENDING_TTL = 18.0
+  local CLAIM_PENDING_TTL = 25.0
+  local RESERVE_TTL = 30.0
+  local SETTLE_BACKOFF = 6.0
+
+  local function now()
+    return Time.time
+  end
+
+  local function playerID()
+    local id = nil
+    pcall(function() id = xyd.Global and xyd.Global.playerID end)
+    if not id then
+      pcall(function() id = playerModel():getPlayerID() end)
+    end
+    return tostring(id or "")
+  end
+
+  local function applyStatus(text, state)
+    local t = now()
+    local changed = (text ~= LH.statusText) or (state ~= LH.statusState)
+    if changed or t - (LH.statusAt or 0) >= STATUS_INTERVAL then
+      LH.statusText = text
+      LH.statusState = state
+      LH.statusAt = t
+      saveStatus("lighthouse", state ~= "error", text, state)
+    end
+  end
+
+  local function setError(msg)
+    local s = tostring(msg or "")
+    if s == LH.lastError or s == "" then return end
+    LH.lastError = s
+    LH.lastErrorAt = now()
+    log("LIGHTHOUSE ERROR: " .. s)
+  end
+
+  local function mapIDFromSettings(st)
+    local id = tonumber(st and st.lighthouse_map) or 1
+    if id ~= 1 and id ~= 2 and id ~= 3 then id = 1 end
+    return id
+  end
+
+  local function getModel()
+    local m = nil
+    local ok = pcall(function()
+      m = xyd.ModelManager.get():loadModel(xyd.ModelType.LIGHTHOUSE_ACTIVITY)
+    end)
+    return ok and m or nil, ok and nil or "model"
+  end
+
+  local function sortedShipIDs(m)
+    local ids = {}
+    for id in pairs(m:getShips() or {}) do
+      table.insert(ids, id)
+    end
+    table.sort(ids, function(a, b) return tostring(a) < tostring(b) end)
+    return ids
+  end
+
+  local function targetKey(mapID, x, y)
+    return tostring(mapID) .. ":" .. tostring(x) .. ":" .. tostring(y)
+  end
+
+  local function clearExpired(t)
+    for k, exp in pairs(LH.dispatchPending) do
+      if t > exp then LH.dispatchPending[k] = nil end
+    end
+    for k, exp in pairs(LH.claimPending) do
+      if t > exp then LH.claimPending[k] = nil end
+    end
+    for k, exp in pairs(LH.reserved) do
+      if t > exp then LH.reserved[k] = nil end
+    end
+  end
+
+  local function pendingDispatchCount()
+    local n = 0
+    for _ in pairs(LH.dispatchPending) do n = n + 1 end
+    return n
+  end
+
+  local function pendingClaimCount()
+    local n = 0
+    for _ in pairs(LH.claimPending) do n = n + 1 end
+    return n
+  end
+
+  local function shipCounts(m, ids)
+    local counts = { idles = 0, sailing = 0, unloading = 0, auto = 0, locked = 0 }
+    for _, id in ipairs(ids) do
+      local state = m:getShipState(id)
+      if state == SHIP_IDLE then counts.idles = counts.idles + 1
+      elseif state == SHIP_UNLOADING then counts.unloading = counts.unloading + 1
+      elseif state == SHIP_SAILING then counts.sailing = counts.sailing + 1
+      elseif state == 1 or state == 2 or state == 4 then counts.auto = counts.auto + 1
+      elseif state == -1 then counts.locked = counts.locked + 1
+      end
+    end
+    return counts
+  end
+
+  local function qualityOf(itemID)
+    local q = 0
+    pcall(function()
+      q = tonumber(xyd.tables.item:getColor(itemID)) or 0
+    end)
+    return q
+  end
+
+  -- План груза: материалы для улучшения кораблей важнее всего,
+  -- затем предметы по качеству; при равенстве — уже загруженное/более раннее.
+  local function planCargo(m, task, rows, cols)
+    rows = tonumber(rows) or (task and tonumber(task.rows)) or 2
+    cols = tonumber(cols) or (task and tonumber(task.cols)) or 2
+    local logs = (task and task.logs) or {}
+    local loaded = {}
+    pcall(function()
+      for _, p in ipairs((task and task.receive and task.receive.placed) or {}) do
+        if p and p.cargo then loaded[p.cargo] = true end
+      end
+    end)
+    local list = {}
+    local order = 0
+    for li, log in ipairs(logs) do
+      for _, cargo in ipairs((log and log.cargos) or {}) do
+        order = order + 1
+        local itemID = tonumber(cargo.itemID)
+        list[#list + 1] = {
+          cargo = cargo,
+          itemID = itemID,
+          isMaterial = (itemID and MATERIALS[itemID]) == true,
+          quality = qualityOf(itemID or cargo.itemID),
+          order = order,
+          loaded = loaded[cargo] == true,
+        }
+      end
+    end
+    table.sort(list, function(a, b)
+      if a.isMaterial ~= b.isMaterial then return a.isMaterial end
+      if a.quality ~= b.quality then return a.quality > b.quality end
+      if a.loaded ~= b.loaded then return a.loaded end
+      return a.order < b.order
+    end)
+    local used = {}
+    local placed = {}
+    local discarded = {}
+    local function cellUsed(r, c)
+      return used[r] and used[r][c] == true
+    end
+    for _, item in ipairs(list) do
+      local size = (item.cargo.isBig and 2) or 1
+      local placedHere = false
+      if size <= rows and size <= cols then
+        for r = 1, rows - size + 1 do
+          for c = 1, cols - size + 1 do
+            local free = true
+            for rr = r, r + size - 1 do
+              for cc = c, c + size - 1 do
+                if cellUsed(rr, cc) then free = false; break end
+              end
+              if not free then break end
+            end
+            if free then
+              for rr = r, r + size - 1 do
+                used[rr] = used[rr] or {}
+                for cc = c, c + size - 1 do used[rr][cc] = true end
+              end
+              placed[#placed + 1] = { cargo = item.cargo, col = c, row = r }
+              placedHere = true
+              break
+            end
+          end
+          if placedHere then break end
+        end
+      end
+      if not placedHere then
+        discarded[#discarded + 1] = item.cargo
+      end
+    end
+    return placed, discarded, list
+  end
+
+  local function cargoSummary(list)
+    local mats, gold, orange, purple, blue, green = 0, 0, 0, 0, 0, 0
+    for _, it in ipairs(list or {}) do
+      if it.isMaterial then mats = mats + 1
+      elseif it.quality >= 5 then gold = gold + 1
+      elseif it.quality == 4 then orange = orange + 1
+      elseif it.quality == 3 then purple = purple + 1
+      elseif it.quality == 2 then blue = blue + 1
+      else green = green + 1
+      end
+    end
+    return string.format("materials=%d gold=%d orange=%d purple=%d blue=%d green=%d", mats, gold, orange, purple, blue, green)
+  end
+
+  local function claimTask(m, shipID, task, t)
+    if not task or not task.logs then return false end
+    if not task.receive then
+      local ok, err = pcall(function() m:enterReceive(task) end)
+      if not ok then setError("enterReceive: " .. tostring(err)); return false end
+    end
+    if not task.receive then setError("no receive state"); return false end
+
+    local placed, discarded, list = planCargo(m, task)
+    local logs = task.logs or {}
+    local ok, err = pcall(function() m:applyOrganize(task, placed, discarded) end)
+    if not ok then
+      -- На случай другой версии модели выставляем состояние напрямую.
+      task.receive.placed = placed
+      task.receive.discarded = discarded
+      task.receive.pending = nil
+    end
+    task.receive.pending = nil
+    task.receive.logIndex = #logs
+    for _, p in ipairs(placed) do
+      if p.cargo then p.cargo.identified = true end
+    end
+    local okClaim, sent, why = pcall(function() return m:claimReceive(task) end)
+    if not okClaim then
+      setError("claimReceive: " .. tostring(sent))
+      return false
+    end
+    if not sent then
+      setError("claimReceive returned false: " .. tostring(why))
+      return false
+    end
+    LH.collected = LH.collected + #placed
+    LH.lastAction = "collected ship=" .. tostring(shipID)
+      .. " kept=" .. tostring(#placed) .. " discarded=" .. tostring(#discarded)
+      .. " [" .. cargoSummary(list) .. "]"
+    LH.lastActionAt = t
+    log("LIGHTHOUSE: " .. LH.lastAction)
+    return true
+  end
+
+  local function buildFrontierCandidates(m, mapID, t)
+    local list = {}
+    local size = tonumber(m:getMapSize(mapID)) or 0
+    if size <= 0 then return list end
+    local pointTable = xyd.tables.voyagePoint
+    for y = 0, size - 1 do
+      for x = 0, size - 1 do
+        if m:getCellState(mapID, x, y) == CELL_FRONTIER then
+          local pid = nil
+          pcall(function() pid = pointTable:getPointIDByCell(mapID, x, y) end)
+          if pid then
+            local key = targetKey(mapID, x, y)
+            local exp = LH.reserved[key]
+            if not exp or exp <= t then
+              list[#list + 1] = {
+                mapID = mapID, x = x, y = y, pointID = nil, key = key,
+              }
+            end
+          end
+        end
+      end
+    end
+    return list
+  end
+
+  local function buildEventCandidates(m, mapID, t)
+    local list = {}
+    for _, point in ipairs(m:getPoints(mapID) or {}) do
+      local key = targetKey(mapID, point.x, point.y)
+      local exp = LH.reserved[key]
+      if (not exp or exp <= t) and not m:getTaskByEvent(mapID, point.id) then
+        local ev = m:getEventByPoint(mapID, point.id)
+        if ev then
+          list[#list + 1] = {
+            mapID = mapID, x = point.x, y = point.y, pointID = point.id,
+            key = key, quality = tonumber(ev.quality) or 0,
+            refreshTime = tonumber(ev.refreshTime) or 0,
+          }
+        end
+      end
+    end
+    table.sort(list, function(a, b)
+      if a.quality ~= b.quality then return a.quality > b.quality end
+      if a.refreshTime ~= b.refreshTime then return a.refreshTime < b.refreshTime end
+      if a.y ~= b.y then return a.y < b.y end
+      return a.x < b.x
+    end)
+    return list
+  end
+
+  local function targetDuration(m, target, shipID)
+    local ok, _fuel, dur = pcall(function()
+      return m:getTargetCost(target, shipID)
+    end)
+    if not ok then return nil end
+    return tonumber(dur)
+  end
+
+  local function dispatchOne(m, shipID, target, t)
+    local ok, sent, why = pcall(function() return m:dispatch(target, shipID) end)
+    if not ok then
+      LH.dispatchBackoff[shipID] = t + SETTLE_BACKOFF
+      setError("dispatch: " .. tostring(sent))
+      return false
+    end
+    if not sent then
+      LH.dispatchBackoff[shipID] = t + SETTLE_BACKOFF
+      setError("dispatch returned false: " .. tostring(why))
+      return false
+    end
+    LH.dispatchPending[shipID] = t + DISPATCH_PENDING_TTL
+    LH.dispatchBackoff[shipID] = t + SETTLE_BACKOFF
+    LH.reserved[target.key] = t + RESERVE_TTL
+    LH.sent = LH.sent + 1
+    LH.lastAction = "dispatch ship=" .. tostring(shipID) .. " map=" .. tostring(target.mapID)
+      .. " x=" .. tostring(target.x) .. " y=" .. tostring(target.y)
+    LH.lastActionAt = t
+    log("LIGHTHOUSE: " .. LH.lastAction)
+    return true
+  end
+
+  local function processShips(m, mapID, t, progress)
+    local ids = sortedShipIDs(m)
+    local counts = shipCounts(m, ids)
+
+    -- 1) Разгружаем вернувшиеся корабли: распознать и забрать груз.
+    for _, shipID in ipairs(ids) do
+      if m:getShipState(shipID) == SHIP_UNLOADING then
+        local backoff = LH.claimBackoff[shipID] or 0
+        local waiting = (LH.claimPending[shipID] or 0) > t
+        if not waiting and t >= backoff then
+          local task = m:getShipTask(shipID)
+          if task then
+            local ok = claimTask(m, shipID, task, t)
+            if ok then
+              LH.claimPending[shipID] = t + CLAIM_PENDING_TTL
+            else
+              LH.claimBackoff[shipID] = t + SETTLE_BACKOFF
+            end
+          end
+        end
+      end
+    end
+
+    -- 2) Отправляем все свободные корабли.
+    local idle = {}
+    for _, shipID in ipairs(ids) do
+      if m:getShipState(shipID) == SHIP_IDLE then
+        local blocked = (LH.dispatchPending[shipID] or 0) > t
+          or (LH.dispatchBackoff[shipID] or 0) > t
+        if not blocked then idle[#idle + 1] = shipID end
+      end
+    end
+    if #idle == 0 then return counts end
+
+    local used = {}
+    if progress < 100 then
+      local candidates = buildFrontierCandidates(m, mapID, t)
+      for _, shipID in ipairs(idle) do
+        local best, bestDur = nil, nil
+        for _, target in ipairs(candidates) do
+          if not used[target.key] and not (LH.reserved[target.key] or 0) > t then
+            local dur = targetDuration(m, target, shipID)
+            if dur and (not bestDur or dur < bestDur or
+               (dur == bestDur and target.y < best.y or
+                (dur == bestDur and target.y == best.y and target.x < best.x))) then
+              best, bestDur = target, dur
+            end
+          end
+        end
+        if best then
+          if dispatchOne(m, shipID, best, t) then used[best.key] = true end
+        end
+      end
+    else
+      local candidates = buildEventCandidates(m, mapID, t)
+      local ci = 1
+      for _, shipID in ipairs(idle) do
+        local chosen = nil
+        while ci <= #candidates do
+          local target = candidates[ci]
+          ci = ci + 1
+          if not used[target.key] and not (LH.reserved[target.key] or 0) > t then
+            chosen = target
+            break
+          end
+        end
+        if chosen then
+          if dispatchOne(m, shipID, chosen, t) then used[chosen.key] = true end
+        end
+      end
+    end
+
+    return counts
+  end
+
+  local function tick(st)
+    if not st or not st.lighthouse then return end
+    local t = now()
+    if t - (LH.lastTickAt or 0) < TICK_INTERVAL then return end
+    LH.lastTickAt = t
+
+    local uid = playerID()
+    local mapID = mapIDFromSettings(st)
+    if uid ~= LH.uid or mapID ~= LH.mapID then
+      LH.uid = uid
+      LH.mapID = mapID
+      LH.dispatchPending = {}
+      LH.claimPending = {}
+      LH.dispatchBackoff = {}
+      LH.claimBackoff = {}
+      LH.reserved = {}
+      LH.sent = 0
+      LH.collected = 0
+      LH.infoReqAt = 0
+      LH.mapReqAt = 0
+      LH.lastAction = ""
+      LH.statusText = ""
+      LH.statusState = ""
+    end
+
+    local m = getModel()
+    if not m then return end
+    if not m:isFuncOpen() then
+      applyStatus("Маяк ещё не открыт", "success")
+      return
+    end
+
+    if not m.infoLoaded_ then
+      if not m.infoRequesting_ and t >= (LH.infoReqAt or 0) then
+        LH.infoReqAt = t + INFO_RETRY
+        pcall(function() m:reqInfo(true) end)
+      end
+      applyStatus("Маяк · загрузка данных", "running")
+      return
+    end
+    if not m.mapLoaded_ then
+      if t >= (LH.mapReqAt or 0) then
+        LH.mapReqAt = t + MAP_RETRY
+        pcall(function() m:reqMapInfo() end)
+      end
+      applyStatus("Маяк · загрузка карты", "running")
+      return
+    end
+
+    clearExpired(t)
+    -- Снимаем отметки ожидания, когда сервер уже применил их к кораблю.
+    local ids = sortedShipIDs(m)
+    for _, shipID in ipairs(ids) do
+      local state = m:getShipState(shipID)
+      if state ~= SHIP_IDLE then LH.dispatchPending[shipID] = nil end
+      if state ~= SHIP_UNLOADING then LH.claimPending[shipID] = nil end
+    end
+
+    local mapName = m:getMapName(mapID) or ("карта " .. tostring(mapID))
+    if not m:isMapUnlocked(mapID) then
+      applyStatus("Маяк · " .. tostring(mapName) .. ": карта закрыта", "success")
+      return
+    end
+
+    local progress = tonumber(m:getExploreRate(mapID)) or 0
+    local counts = processShips(m, mapID, t, progress)
+    counts = shipCounts(m, ids)
+    local mode = progress >= 100 and "события" or "туман"
+    local text = string.format(
+      "Маяк · %s %d%% · %s · в рейсе %d · ждут груз %d · свободно %d",
+      tostring(mapName), progress, mode, counts.sailing, counts.unloading, counts.idles
+    )
+    if LH.collected > 0 then
+      text = text .. " · собрано " .. tostring(LH.collected)
+    end
+    local recentError = LH.lastError and (t - (LH.lastErrorAt or 0)) < 20
+    if recentError then
+      local errText = tostring(LH.lastError or "ошибка")
+      if #errText > 80 then errText = errText:sub(1, 77) .. "..." end
+      text = text .. " · ошибка: " .. errText
+    end
+    local state = "success"
+    if pendingDispatchCount() > 0 or pendingClaimCount() > 0 then
+      state = "running"
+    end
+    if recentError then state = "error" end
+    applyStatus(text, state)
+  end
+
+  function doLighthouseTick(st)
+    local ok, err = pcall(tick, st)
+    if not ok then
+      local s = tostring(err)
+      if s ~= LH.lastTickErr then
+        LH.lastTickErr = s
+        log("LIGHTHOUSE TICK ERROR: " .. s)
+        setError(s)
+      end
+    end
+  end
+
+  LH.debug = {
+    tick = doLighthouseTick,
+    planCargo = planCargo,
+    buildFrontierCandidates = buildFrontierCandidates,
+    buildEventCandidates = buildEventCandidates,
+    claimTask = claimTask,
+    state = LH,
+  }
+end)
+
