@@ -10421,11 +10421,11 @@ pcall(function()
   end
 
   local function targetDuration(m, target, shipID)
-    local ok, _fuel, dur = pcall(function()
+    local ok, cost = pcall(function()
       return m:getTargetCost(target, shipID)
     end)
     if not ok then return nil end
-    return tonumber(dur)
+    return tonumber(cost)
   end
 
   local function dispatchOne(m, shipID, target, t)
@@ -10632,6 +10632,7 @@ pcall(function()
     planCargo = planCargo,
     buildFrontierCandidates = buildFrontierCandidates,
     buildEventCandidates = buildEventCandidates,
+    targetDuration = targetDuration,
     claimTask = claimTask,
     state = LH,
   }
