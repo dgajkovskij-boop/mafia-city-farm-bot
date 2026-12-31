@@ -1,14 +1,14 @@
 {
   "bot": {
-    "version": "1.0.54",
-    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.54/MafiaFarmBot.exe",
-    "sha256": "6a59b60ee5f4fbce02f4112ae9162fa8c9bfe4ffea87d6f0839d7ea1a524a078"
+    "version": "1.0.55",
+    "url": "https://github.com/dgajkovskij-boop/mafia-city-farm-bot/releases/download/1.0.55/MafiaFarmBot.exe",
+    "sha256": "447b5dd21384851079825cca0f96db9999fdd9a372a25b67df77b99a7f4a7703"
   },
   "mod": {
-    "version": "2026-12-30-3",
+    "version": "2026-12-31-1",
     "menu_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/menu.lua",
     "main_url": "https://raw.githubusercontent.com/dgajkovskij-boop/mafia-city-farm-bot/main/main.lua.enc",
-    "sha256_menu": "0e802cd1c4980774426d8237b03a6b6ecbbbf18960f79b45e5f7128410bd1e20",
+    "sha256_menu": "10e5f539e3364607121c8ab50b321de47804782e496aef72386b4480092f4964",
     "sha256_main": "5f7e8a12c4e50c9e1a31145731454e5ce5d31e7656cd13d8d063bc7431a2d271"
   },
   "agent": {
