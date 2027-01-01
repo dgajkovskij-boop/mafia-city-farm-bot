@@ -113,6 +113,7 @@ local criminalPending = nil
 local criminalWaiting = false
 local formationWaitAt = nil
 local criminalLastSentAt = nil
+CRIMINAL_REARM = CRIMINAL_REARM or { pending = false, free = nil }
 local findPending = nil
 local sendCriminalMarch
 local gatherNextAt = nil
@@ -2423,12 +2424,16 @@ end
 
 -- ===== СОВМЕСТНЫЕ ЗАДАНИЯ (Сокровища альянса) =====
 CLAN_ASSIST = { done = false, sent = 0, at = nil, infoAt = nil,
-                reqCount = 0, firstReqAt = nil, max = 20, skip = {} }
+                reqCount = 0, firstReqAt = nil, max = 20, skip = {},
+                helpReqAt = nil, helpReqCount = 0,
+                helpPendingKey = nil, helpPendingAt = nil, helpTimesBefore = nil,
+                nextCheckAt = nil }
 
 -- Отмечает совместное задание выполненным.
 function clanAssistDone(action, extra)
   CLAN_ASSIST.sent = CLAN_ASSIST.sent + 1
   CLAN_ASSIST.at = Time.time
+  CLAN_ASSIST.nextCheckAt = nil
   log('CLAN_ASSIST: ' .. tostring(action) .. ' ' .. tostring(extra))
   saveStatus('clan_assist', true, 'совместные: ' .. tostring(action) .. ' ('
     .. tostring(CLAN_ASSIST.sent) .. ')', 'running')
@@ -2536,12 +2541,48 @@ function clanAssistHelpOthers(at, others)
   local helpTimes = 0
   pcall(function() helpTimes = at:getHelpTimes() or 0 end)
   if helpTimes <= 0 then return false end
+  local activeKey, activeUntil = nil, 0
+  pcall(function()
+    activeKey = at:getHelpKey()
+    activeUntil = tonumber(at:getHelpTime()) or 0
+  end)
+  if activeKey and activeUntil > xyd.getServerTime() then return false end
+
+  -- Сервер принимает помощь по одному заданию за раз: ждём, пока
+  -- задание исчезнет из списка (или уменьшится число попыток), и только
+  -- потом отправляем следующее. Иначе остальные запросы теряются.
+  local pending = CLAN_ASSIST.helpPendingKey
+  if pending then
+    local info = (others or {})[pending]
+    local before = tonumber(CLAN_ASSIST.helpTimesBefore) or helpTimes
+    local confirmed = (not info) or (helpTimes < before)
+    if info and not confirmed then
+      pcall(function() confirmed = info:isFinished() and true or false end)
+    end
+    if confirmed then
+      CLAN_ASSIST.helpPendingKey = nil
+      CLAN_ASSIST.helpPendingAt = nil
+      CLAN_ASSIST.helpTimesBefore = nil
+    elseif CLAN_ASSIST.helpPendingAt and Time.time - CLAN_ASSIST.helpPendingAt < 5 then
+      saveStatus('clan_assist', true, 'совместные задания: помогаю…', 'running')
+      return true
+    else
+      CLAN_ASSIST.helpPendingKey = nil
+      CLAN_ASSIST.helpPendingAt = nil
+      CLAN_ASSIST.helpTimesBefore = nil
+      CLAN_ASSIST.skip[pending] = nil
+    end
+  end
+
   for key, info in pairs(others or {}) do
     if info then
       local fin = false
       pcall(function() fin = info:isFinished() end)
       if not fin and not CLAN_ASSIST.skip[key] then
         CLAN_ASSIST.skip[key] = true
+        CLAN_ASSIST.helpTimesBefore = helpTimes
+        CLAN_ASSIST.helpPendingKey = key
+        CLAN_ASSIST.helpPendingAt = Time.time
         local ok = pcall(function()
           local msg = messages_pb.help_open_alliance_treasure_req()
           msg.key = key
@@ -2551,6 +2592,10 @@ function clanAssistHelpOthers(at, others)
           clanAssistDone("помогаю", tostring(key))
           return true
         end
+        CLAN_ASSIST.helpPendingKey = nil
+        CLAN_ASSIST.helpPendingAt = nil
+        CLAN_ASSIST.helpTimesBefore = nil
+        CLAN_ASSIST.skip[key] = nil
       end
     end
   end
@@ -2591,16 +2636,21 @@ function doClanAssistTick(st)
   if not botFlagExists() then
     CLAN_ASSIST.done = false; CLAN_ASSIST.sent = 0; CLAN_ASSIST.at = nil
     CLAN_ASSIST.infoAt = nil; CLAN_ASSIST.reqCount = 0; CLAN_ASSIST.firstReqAt = nil
-    CLAN_ASSIST.skip = {}
+    CLAN_ASSIST.skip = {}; CLAN_ASSIST.helpReqAt = nil; CLAN_ASSIST.helpReqCount = 0
+    CLAN_ASSIST.helpPendingKey = nil; CLAN_ASSIST.helpPendingAt = nil; CLAN_ASSIST.helpTimesBefore = nil
+    CLAN_ASSIST.nextCheckAt = nil
     return
   end
   if not st or st.clan ~= true or st.clan_assist ~= true then
     CLAN_ASSIST.done = false; CLAN_ASSIST.sent = 0; CLAN_ASSIST.at = nil
     CLAN_ASSIST.infoAt = nil; CLAN_ASSIST.reqCount = 0; CLAN_ASSIST.firstReqAt = nil
-    CLAN_ASSIST.skip = {}
+    CLAN_ASSIST.skip = {}; CLAN_ASSIST.helpReqAt = nil; CLAN_ASSIST.helpReqCount = 0
+    CLAN_ASSIST.helpPendingKey = nil; CLAN_ASSIST.helpPendingAt = nil; CLAN_ASSIST.helpTimesBefore = nil
+    CLAN_ASSIST.nextCheckAt = nil
     return
   end
   if CLAN_ASSIST.done then return end
+  if CLAN_ASSIST.nextCheckAt and Time.time < CLAN_ASSIST.nextCheckAt then return end
   if not gameReady() then return end
 
   local am, aiID = nil, 0
@@ -2632,7 +2682,35 @@ function doClanAssistTick(st)
     list = at:getTreasureList() or {}
   end)
 
-  if #myList == 0 and next(others) == nil and #list == 0 then
+  -- Список помощи приходит отдельным запросом. Его нельзя пропускать,
+  -- если уже есть другие списки/задания, иначе бот не увидит чужие задания.
+  local helpTimes = 0
+  pcall(function() helpTimes = at:getHelpTimes() or 0 end)
+  local activeHelpKey, activeHelpUntil = nil, 0
+  pcall(function()
+    activeHelpKey = at:getHelpKey()
+    activeHelpUntil = tonumber(at:getHelpTime()) or 0
+  end)
+  local helpActive = activeHelpKey and activeHelpUntil > xyd.getServerTime()
+  if not helpActive and (not others or next(others) == nil) and helpTimes > 0 then
+    if (CLAN_ASSIST.helpReqCount or 0) == 0 then
+      CLAN_ASSIST.helpReqCount = 1
+      CLAN_ASSIST.helpReqAt = Time.time
+      pcall(function()
+        local hm = messages_pb.get_help_treasures_info_req()
+        xyd.Backend.get():request(xyd.mid.GET_HELP_TREASURES_INFO, hm)
+      end)
+      log('CLAN_ASSIST: request help list')
+      saveStatus('clan_assist', true, T('status.clan.joint_loading'), 'running')
+      return
+    end
+    if CLAN_ASSIST.helpReqAt and Time.time - CLAN_ASSIST.helpReqAt < 3 then
+      saveStatus('clan_assist', true, T('status.clan.joint_loading'), 'running')
+      return
+    end
+  end
+
+  if not helpActive and #myList == 0 and next(others) == nil and #list == 0 then
     if not CLAN_ASSIST.infoAt or Time.time - CLAN_ASSIST.infoAt > 5 then
       CLAN_ASSIST.infoAt = Time.time
       if not CLAN_ASSIST.firstReqAt then CLAN_ASSIST.firstReqAt = Time.time end
@@ -2673,12 +2751,19 @@ function doClanAssistTick(st)
   local cntMy, cntOthers, cntRew, cntList = #myList, 0, 0, #list
   for _ in pairs(others or {}) do cntOthers = cntOthers + 1 end
   for _ in pairs(rewards or {}) do cntRew = cntRew + 1 end
-  saveStatus('clan_assist', true, string.format(
-    'совместные задания: нечего выполнять (мои %d, помощь %d, награды %d, список %d)',
-    cntMy, cntOthers, cntRew, cntList), 'success')
+  if helpActive then
+    saveStatus('clan_assist', true, 'совместные задания: помощь уже идёт', 'success')
+  else
+    saveStatus('clan_assist', true, string.format(
+      'совместные задания: нечего выполнять (мои %d, помощь %d, награды %d, список %d)',
+      cntMy, cntOthers, cntRew, cntList), 'success')
+  end
   log('CLAN_ASSIST: nothing to do my=' .. cntMy .. ' others=' .. cntOthers
       .. ' rewards=' .. cntRew .. ' list=' .. cntList)
-  CLAN_ASSIST.done = true
+  -- Не помечаем функцию выполненной навсегда: награда/список помощи/
+  -- бесплатное открытие могут появиться через несколько секунд или позже
+  -- по таймеру. Пока бот активен, перепроверяем каждые 5 секунд.
+  CLAN_ASSIST.nextCheckAt = Time.time + 5
 end
 
 -- Выводит в лог сокровища.
@@ -3583,6 +3668,19 @@ local criminalDone = false
 local criminalLevelPrev = nil
 local criminalModePrev = nil
 
+-- Временное завершение криминала (нет войск/линий): разрешаем
+-- перезапуск, когда появится свободная линия/войска. Лимиты атак,
+-- энергии и времени сюда не попадают — они завершают криминал штатно.
+function markCriminalTemporaryDone()
+  criminalDone = true
+  CRIMINAL_REARM.pending = true
+  local fl = 0
+  pcall(function()
+    fl = tonumber(freeMarchLines()) or 0
+  end)
+  CRIMINAL_REARM.free = fl
+end
+
 -- формат времени: 125 -> "2:05"
 local function fmtTime(sec)
   sec = math.max(0, math.floor(tonumber(sec) or 0))
@@ -4107,11 +4205,15 @@ end
 local function doCriminalTick(st)
   -- все функции работают только при включённом боте (файл bot_on)
   if not botFlagExists() then
+    CRIMINAL_REARM.pending = false
+    CRIMINAL_REARM.free = nil
     criminalDone = false
     criminalStartedAt = nil
     return
   end
   if not st or st.criminal ~= true then
+    CRIMINAL_REARM.pending = false
+    CRIMINAL_REARM.free = nil
     criminalDone = false    -- ????? ??? ?????????? ???????
     criminalStartedAt = nil
     return
@@ -4119,10 +4221,37 @@ local function doCriminalTick(st)
   if (st.criminal_mode or "street") == "king" then
     return doStreetKingTick(st)
   end
-  if criminalDone then criminalStartedAt = nil; return end
+  if criminalDone then
+    criminalStartedAt = nil
+    if CRIMINAL_REARM.pending and st and st.criminal == true then
+      local freeNow = 0
+      pcall(function()
+        freeNow = tonumber(freeMarchLines()) or 0
+      end)
+      if CRIMINAL_REARM.free == nil then CRIMINAL_REARM.free = freeNow end
+      if freeNow > CRIMINAL_REARM.free then
+        local oldFree = CRIMINAL_REARM.free
+        criminalDone = false
+        CRIMINAL_REARM.pending = false
+        CRIMINAL_REARM.free = nil
+        criminalCycle = false
+        criminalWaiting = false
+        criminalSentCount = 0
+        log('CRIMINAL: rearm after free line ' .. tostring(oldFree) .. ' -> ' .. tostring(freeNow))
+      else
+        if freeNow < CRIMINAL_REARM.free then CRIMINAL_REARM.free = freeNow end
+        return
+      end
+    else
+      return
+    end
+  end
   if not gameReady() then return end
-  -- лимит времени за заход: не упираться в 10-минутный таймаут бота
-  if criminalCycle and criminalStartedAt and (Time.time - criminalStartedAt) > 360 then
+  -- лимит времени за заход: не упираться в 10-минутный таймаут бота.
+  -- Пока есть энергия (>30), не обрываем криминал по времени, иначе энергия простаивает.
+  local tili = 0
+  pcall(function() tili = tonumber(playerModel():getTili()) or 0 end)
+  if criminalCycle and criminalStartedAt and (Time.time - criminalStartedAt) > 360 and tili <= 30 then
     saveStatus('criminal', true,
       string.format('выполнено: отправлено %d (лимит времени)', criminalSentCount), 'success')
     log('CRIMINAL: done by time sent=' .. tostring(criminalSentCount))
@@ -4178,7 +4307,7 @@ local function doCriminalTick(st)
     end
     criminalSentCount = 0
     criminalCycle = false
-    criminalDone = true
+    markCriminalTemporaryDone()
     return
   end
 
@@ -4295,7 +4424,7 @@ local function doCriminalTick(st)
       'возврат ' .. fmtTime(remain) .. ' (> 3 мин)', 'success')
     log('CRIMINAL: stop, march return ' .. tostring(math.floor(remain)) .. 's')
     criminalSentCount = 0
-    criminalDone = true
+    markCriminalTemporaryDone()
     criminalCycle = false
     return
   end
@@ -4332,7 +4461,7 @@ local function doCriminalTick(st)
       log('CRIMINAL: no free troops')
       criminalSentCount = 0
       criminalCycle = false
-      criminalDone = true
+      markCriminalTemporaryDone()
       return
     end
     criminalFormation = 0
@@ -4808,6 +4937,7 @@ STR = {
     ['status.prison.no_model']  = 'тюрьма: нет данных',
     ['status.prison.assign']    = 'тюрьма: назначаю войска (формирование %s)…',
     ['status.prison.no_troops'] = 'тюрьма: в формировании %s нет войск',
+    ['status.prison.no_heroes'] = 'тюрьма: нет свободных героев',
     ['status.prison.no_battle'] = 'тюрьма: войска не назначены',
     ['status.prison.sweep']     = 'тюрьма: зачистка до уровня %s (Тили %s)…',
     ['status.prison.sweep_na']  = 'тюрьма: зачистка недоступна',
@@ -4992,6 +5122,7 @@ STR = {
     ['status.prison.no_model']  = 'prison: no data',
     ['status.prison.assign']    = 'prison: assigning troops (formation %s)…',
     ['status.prison.no_troops'] = 'prison: formation %s has no troops',
+    ['status.prison.no_heroes'] = 'prison: no free heroes',
     ['status.prison.no_battle'] = 'prison: troops not assigned',
     ['status.prison.sweep']     = 'prison: sweeping to layer %s (stamina %s)…',
     ['status.prison.sweep_na']  = 'prison: sweep unavailable',
@@ -5136,6 +5267,10 @@ GARDEN_SELL_LAST = GARDEN_SELL_LAST or 0
 GARDEN_SELL_DENIED = GARDEN_SELL_DENIED or {}
 GARDEN_SELL_DONE = GARDEN_SELL_DONE or false
 GARDEN_STATS = GARDEN_STATS or { harv = {}, plant = {}, sell = {}, buy = {}, err = false }
+GARDEN_STATUS_AT = GARDEN_STATUS_AT or 0
+GARDEN_STATUS_TEXT = GARDEN_STATUS_TEXT or ''
+GARDEN_STATUS_STATE = GARDEN_STATUS_STATE or ''
+GARDEN_CHILD_STATUS = GARDEN_CHILD_STATUS or {}
 GARDEN_STOLEN = GARDEN_STOLEN or 0            -- украдено сегодня (из base_info.stolen_num)
 GARDEN_STEAL_MEMBER = GARDEN_STEAL_MEMBER or nil
 GARDEN_STEAL_AT = GARDEN_STEAL_AT or 0
@@ -5296,6 +5431,28 @@ local function gardenStatusText(stt)
   end
   if #parts == 0 then return T('status.plantation.idle') end
   return table.concat(parts, '\n')
+end
+
+function gardenSaveStatus(ok, text, state)
+  local t = Time.time
+  local st = state or (ok and 'success' or 'error')
+  if text ~= GARDEN_STATUS_TEXT or st ~= GARDEN_STATUS_STATE
+     or t - (GARDEN_STATUS_AT or 0) >= 5 then
+    GARDEN_STATUS_AT = t
+    GARDEN_STATUS_TEXT = text
+    GARDEN_STATUS_STATE = st
+    saveStatus('plantation', ok, text, st)
+  end
+end
+
+function gardenChildStatus(key, ok, text, state)
+  local t = Time.time
+  local st = state or (ok and 'success' or 'error')
+  local c = GARDEN_CHILD_STATUS[key]
+  if not c or text ~= c.text or st ~= c.state or t - (c.at or 0) >= 5 then
+    GARDEN_CHILD_STATUS[key] = { at = t, text = text, state = st }
+    saveStatus(key, ok, text, st)
+  end
 end
 
 ISLAND_LIKE_DONE = ISLAND_LIKE_DONE or {}
@@ -5709,9 +5866,19 @@ local function prisonDefaultHeroes()
   pcall(function()
     local hm = xyd.ModelManager.get():loadModel(xyd.ModelType.HERO)
     local maxNum = nil
-    pcall(function() maxNum = xyd.getHeroAndSeasonHeroMaxMarchNum(xyd.getHeroMaxMarchNum(), nil) end)
-    local r = { hm:getCanUseHeroIDsByMarchType(nil, nil, nil, maxNum) }
-    if r and r[1] then ids = r[1] end
+    pcall(function() maxNum = tonumber(xyd.getHeroMaxMarchNum()) or nil end)
+    if not maxNum or maxNum <= 0 then maxNum = 5 end
+    local free = hm:getFreeHeros({}) or {}
+    for _, hid in ipairs(free) do
+      local canGo = true
+      pcall(function() canGo = hm:canHeroMarchOutByEnergy(hid) ~= false end)
+      local heli = false
+      pcall(function() heli = xyd.checkIfHelicopter(hid) == true end)
+      if canGo and not heli then
+        ids[#ids + 1] = hid
+        if #ids >= maxNum then break end
+      end
+    end
   end)
   return ids or {}
 end
@@ -5759,6 +5926,7 @@ local function prisonSendAssign(form)
       table.insert(msg.hero_list, hid)
     end
   end
+  if #msg.hero_list == 0 then return false, 'no_heroes' end
   xyd.Backend.get():request(xyd.mid.SET_BEAUTY_PVE_BATTLE_INFO, msg)
   return true, #army, #msg.hero_list
 end
@@ -5774,6 +5942,7 @@ function doPrisonTick(st)
     PRISON_BATTLE_TRIES = 0
     PRISON_LAST_LOG = ''
     PRISON_INFO_TRIES = 0
+    PRISON_PREFETCH_AT = nil
     return
   end
   if not gameReady() then return end
@@ -5793,6 +5962,7 @@ function doPrisonTick(st)
     PRISON_BATTLE_TRIES = 0
     PRISON_LAST_LOG = ''
     PRISON_INFO_TRIES = 0
+    PRISON_PREFETCH_AT = nil
   end
 
   local m = prisonModelInstance()
@@ -5801,15 +5971,37 @@ function doPrisonTick(st)
     return
   end
 
+  -- После рестарта игры модель тюрьмы пустая. Сначала запрашиваем данные,
+  -- иначе isSelectedMarch() ещё nil и SET_BEAUTY_PVE_BATTLE_INFO получает 1101.
+  local preLayer, preStep = nil, nil
+  pcall(function() preLayer = m:getCurrLayer() end)
+  pcall(function() preStep = m:getCurrStep() end)
+  if not preLayer or not preStep then
+    if not PRISON_PREFETCH_AT then
+      PRISON_PREFETCH_AT = Time.time
+      pcall(function() m:requestGameInfo() end)
+      saveStatus('prison', true, T('status.prison.loading'), 'running')
+      return
+    elseif Time.time - PRISON_PREFETCH_AT < 5 then
+      saveStatus('prison', true, T('status.prison.loading'), 'running')
+      return
+    end
+  end
+
+
   -- 1) назначение войск: один раз за конфиг (формирование 1..6; либо «как в игре»,
   --    если войска не назначены). Отказ сервера (лимит дня) — не ошибка.
   local assigned = false
-  pcall(function() assigned = m:isSelectedMarch() == true end)
+  pcall(function()
+    local v = m:isSelectedMarch()
+    local n = tonumber(v)
+    assigned = (v == true) or (n ~= nil and n ~= 0)
+  end)
   local needAssign = false
   if form > 0 then
-    needAssign = (PRISON_FORM_SENT ~= form)
+    needAssign = (PRISON_FORM_SENT ~= form) or (not assigned)
   else
-    needAssign = (not assigned) and (PRISON_FORM_SENT ~= 0)
+    needAssign = not assigned
   end
   if needAssign then
     if Time.time - (PRISON_ASSIGN_AT or 0) > 3 then
@@ -5817,6 +6009,11 @@ function doPrisonTick(st)
       local okA, okRes, errRes = pcall(prisonSendAssign, form)
       if okA and okRes == false and errRes == 'no_troops' then
         saveStatus('prison', false, T('status.prison.no_troops', formName), 'error')
+        return
+      end
+      if okA and okRes == false and errRes == 'no_heroes' then
+        log('PRISON: no free heroes for assignment')
+        saveStatus('prison', true, T('status.prison.no_heroes'), 'success')
         return
       end
       if not okA then log('PRISON: assign err ' .. tostring(okRes)) end
@@ -5964,14 +6161,24 @@ function gardenFinish(nowSrv)
     ph = 'error'
     if GARDEN_LAST_ERR then table.insert(parts, GARDEN_LAST_ERR) end
   end
-  saveStatus('plantation', ph == 'error', table.concat(parts, '\n'), ph)
+  gardenSaveStatus( ph == 'error', table.concat(parts, '\n'), ph)
 end
 
 function doPlantationTick(st)
-  if not botFlagExists() then return end
+  if not botFlagExists() then
+    GARDEN_STATS.harv = {}; GARDEN_STATS.plant = {}; GARDEN_STATS.sell = {}; GARDEN_STATS.buy = {}
+    GARDEN_STATS.err = false
+    GARDEN_STATUS_AT = 0; GARDEN_STATUS_TEXT = ''; GARDEN_STATUS_STATE = ''
+    GARDEN_CHILD_STATUS = {}
+    return
+  end
   if not st or st.plantation ~= true then
     GARDEN_DENIED = {}
     GARDEN_DONE = {}
+    GARDEN_STATS.harv = {}; GARDEN_STATS.plant = {}; GARDEN_STATS.sell = {}; GARDEN_STATS.buy = {}
+    GARDEN_STATS.err = false
+    GARDEN_STATUS_AT = 0; GARDEN_STATUS_TEXT = ''; GARDEN_STATUS_STATE = ''
+    GARDEN_CHILD_STATUS = {}
     return
   end
   -- готовность: как у остальных функций (после загрузки базы)
@@ -5989,18 +6196,18 @@ function doPlantationTick(st)
       xyd.Backend.get():request(xyd.mid.GET_FREE_SEED, msg)
     end)
     GARDEN_FREE = false
-    saveStatus('plantation', true, T('status.plantation.free'), 'running')
+    gardenSaveStatus( true, T('status.plantation.free'), 'running')
     return
   end
 
   -- 2) данные сада
   if #GARDEN_LIST == 0 and not GARDEN_INFO_GOT then
     if GARDEN_INFO_TRIES >= 10 then
-      saveStatus('plantation', false, T('status.plantation.err_info'), 'error')
+      gardenSaveStatus( false, T('status.plantation.err_info'), 'error')
       return
     end
     gardenRequestInfo()
-    saveStatus('plantation', true, T('status.plantation.loading'), 'running')
+    gardenSaveStatus( true, T('status.plantation.loading'), 'running')
     return
   end
 
@@ -6038,7 +6245,7 @@ function doPlantationTick(st)
   end
   if harvested > 0 then
     GARDEN_SELL_DONE = false   -- собрали новое: можно продавать
-    saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
+    gardenSaveStatus( true, gardenStatusText(GARDEN_STATS), 'running')
     gardenRequestInfo()
   end
   -- 4) посадка (сначала счастливое, потом остальные)
@@ -6088,12 +6295,12 @@ function doPlantationTick(st)
       for _, nm in ipairs(porder) do
         table.insert(GARDEN_STATS.plant, nm .. ' х ' .. tostring(pcount[nm]))
       end
-      saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
+      gardenSaveStatus( true, gardenStatusText(GARDEN_STATS), 'running')
       gardenRequestInfo()
     else
       GARDEN_STATS.err = true
       GARDEN_LAST_ERR = T('status.plantation.err_seeds')
-      saveStatus('plantation', false, GARDEN_LAST_ERR, 'error')
+      gardenSaveStatus( false, GARDEN_LAST_ERR, 'error')
       return   -- ошибка: не перезаписываем финалом
     end
   end
@@ -6123,7 +6330,7 @@ function doPlantationTick(st)
       if ok then
         GARDEN_SELL_PENDING = next_id
         GARDEN_SELL_LAST = Time.time
-        saveStatus('plantation_sell', true, T('status.plantation.sell_wait'), 'running')
+        gardenChildStatus('plantation_sell', true, T('status.plantation.sell_wait'), 'running')
         return
       end
     else
@@ -6137,7 +6344,7 @@ function doPlantationTick(st)
       end
       GARDEN_STATS.sell = real
       if #real > 0 then
-        saveStatus('plantation_sell', true, gardenStatusText(GARDEN_STATS), 'running')
+        gardenChildStatus('plantation_sell', true, gardenStatusText(GARDEN_STATS), 'running')
       end
     end
   end
@@ -6193,13 +6400,11 @@ function doPlantationTick(st)
         if x == bn then dupB = true; break end
       end
       if not dupB and bn ~= '' then table.insert(GARDEN_STATS.buy, bn) end
-      saveStatus('plantation', true, gardenStatusText(GARDEN_STATS), 'running')
+      gardenSaveStatus( true, gardenStatusText(GARDEN_STATS), 'running')
     elseif noMoney then
       GARDEN_STATS.err = true
       GARDEN_LAST_ERR = T('status.plantation.no_money')
-      saveStatus('plantation', false, GARDEN_LAST_ERR, 'error')
-    else
-      saveStatus('plantation', true, T('status.plantation.idle'), 'success')
+      gardenSaveStatus( false, GARDEN_LAST_ERR, 'error')
     end
   end
 
@@ -6212,7 +6417,7 @@ function doPlantationTick(st)
     local mm = xyd.ModelManager.get()
     local am = mm:loadModel(xyd.ModelType.ALLIANCE_PLANTATION)
     if not am then
-      saveStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
+      gardenChildStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
       gardenFinish(nowSrv); return
     end
 
@@ -6249,10 +6454,10 @@ function doPlantationTick(st)
             if x == nm then dup = true break end
           end
           if not dup then table.insert(GARDEN_STEAL_STATS, nm) end
-          saveStatus('plantation_steal', true,
+          gardenChildStatus('plantation_steal', true,
             T('status.plantation.steal_progress', table.concat(GARDEN_STEAL_STATS, ', '), GARDEN_STOLEN), 'running')
         else
-          saveStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
+          gardenChildStatus('plantation_steal', false, T('status.plantation.steal_err'), 'error')
         end
         GARDEN_STEAL_MEMBER = nil
       else
@@ -6280,13 +6485,13 @@ function doPlantationTick(st)
         if Time.time - (GARDEN_STEAL_LIST_AT or 0) > 3 then
           GARDEN_STEAL_LIST_AT = Time.time
           pcall(function() am:requestAllianceGardenInfo() end)
-          saveStatus('plantation_steal', true, T('status.plantation.steal_list'), 'running')
+          gardenChildStatus('plantation_steal', true, T('status.plantation.steal_list'), 'running')
           gardenFinish(nowSrv); return
         end
-        saveStatus('plantation_steal', true, T('status.plantation.steal_nothing'), 'success')
+        gardenChildStatus('plantation_steal', true, T('status.plantation.steal_nothing'), 'success')
       else
         local names = table.concat(GARDEN_STEAL_STATS, ', ')
-        saveStatus('plantation_steal', true,
+        gardenChildStatus('plantation_steal', true,
           T('status.plantation.steal_done', names, GARDEN_STOLEN), 'success')
         GARDEN_STEAL_STATS = {}
       end
@@ -6302,7 +6507,7 @@ function doPlantationTick(st)
     if okr then
       GARDEN_STEAL_MEMBER = pid
       GARDEN_STEAL_AT = Time.time
-      saveStatus('plantation_steal', true, T('status.plantation.steal_look'), 'running')
+      gardenChildStatus('plantation_steal', true, T('status.plantation.steal_look'), 'running')
     else
       GARDEN_STEAL_DONE[tostring(pid)] = true
     end
@@ -8639,12 +8844,12 @@ local function update()
         log('CRIMINAL: stop, march return ' .. tostring(math.floor(remain2)) .. 's')
         criminalSentCount = 0
         criminalCycle = false
-        criminalDone = true
+        markCriminalTemporaryDone()
       else
         saveStatus('criminal', false, 'нет доступных линий (марш не создан)', 'error')
         log('CRIMINAL: stop, march not created (no free lines)')
         criminalCycle = false
-        criminalDone = true
+        markCriminalTemporaryDone()
       end
     end
   end
@@ -8695,6 +8900,8 @@ local function update()
       if st and (st.criminal_level ~= criminalLevelPrev or st.criminal_mode ~= criminalModePrev) then
         criminalLevelPrev = st and st.criminal_level
         criminalModePrev = st and st.criminal_mode
+        CRIMINAL_REARM.pending = false
+        CRIMINAL_REARM.free = nil
         criminalDone = false
         FORMATION_EMPTY = {}
         pcall(function() if STREETKING_RESET then STREETKING_RESET() end end)
@@ -8820,6 +9027,8 @@ if st and st.mining == true and not findPending and not miningBlocked
           end
         end
       else
+        CRIMINAL_REARM.pending = false
+        CRIMINAL_REARM.free = nil
         criminalDone = false
       end
       if settingsState ~= newAuto then
@@ -10491,7 +10700,7 @@ pcall(function()
       for _, shipID in ipairs(idle) do
         local best, bestDur = nil, nil
         for _, target in ipairs(candidates) do
-          if not used[target.key] and not (LH.reserved[target.key] or 0) > t then
+          if not used[target.key] and (LH.reserved[target.key] or 0) <= t then
             local dur = targetDuration(m, target, shipID)
             if dur and (not bestDur or dur < bestDur or
                (dur == bestDur and target.y < best.y or
@@ -10512,7 +10721,7 @@ pcall(function()
         while ci <= #candidates do
           local target = candidates[ci]
           ci = ci + 1
-          if not used[target.key] and not (LH.reserved[target.key] or 0) > t then
+          if not used[target.key] and (LH.reserved[target.key] or 0) <= t then
             chosen = target
             break
           end
